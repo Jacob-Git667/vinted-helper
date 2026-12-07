@@ -1,0 +1,505 @@
+/**
+ * UI wiring for Vinted Helper. All business logic lives in store.js / ai.js /
+ * photos.js / replies.js (unit-tested); this file only reads the DOM, calls them
+ * and renders.
+ */
+import * as Store from './store.js';
+import * as AI from './ai.js';
+import * as Photos from './photos.js';
+import * as Replies from './replies.js';
+
+const SETTINGS_KEY = 'vh_settings_v1';
+const MAX_PHOTOS = 8;
+const AI_PHOTOS = 4; // photos sent to the AI (front, back, label, detail is enough)
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+let state = Store.load(localStorage);
+let replies = Replies.loadReplies(localStorage);
+let settings = loadSettings();
+/** @type {{src: ImageBitmap|HTMLImageElement, canvas: HTMLCanvasElement, url: string}[]} */
+let photos = [];
+let whiteCanvas = null; // cached white-background version of photo 1
+let stockFilter = 'online';
+
+/* ---------------- helpers ---------------- */
+
+function loadSettings() {
+  try { return { apiKey: '', ...JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}') }; } catch { return { apiKey: '' }; }
+}
+function saveSettings() { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); }
+
+function persist() {
+  try {
+    Store.save(localStorage, state);
+  } catch (e) {
+    toast(e.message, true);
+  }
+  renderBadge();
+}
+
+let toastTimer;
+function toast(msg, isError = false) {
+  const t = $('toast');
+  t.textContent = msg;
+  t.className = 'toast show' + (isError ? ' error' : '');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.className = 'toast'; }, isError ? 4000 : 2000);
+}
+
+async function copy(text, label = 'Copié') {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+  }
+  toast(label + ' ✓');
+}
+
+/**
+ * Small modal. Returns the form values as an object, or null if cancelled.
+ * @param {string} title
+ * @param {string} bodyHtml trusted markup (values must be escaped by caller)
+ */
+let pendingAsk = null; // resolver of the dialog currently shown; only one dialog at a time
+
+function finishAsk(result) {
+  const resolve = pendingAsk;
+  pendingAsk = null;
+  if ($('dlg').open) $('dlg').close();
+  if (resolve) resolve(result);
+}
+
+$('dlg-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const ok = e.submitter && e.submitter.value === 'ok';
+  finishAsk(ok ? Object.fromEntries(new FormData($('dlg-form'))) : null);
+});
+$('dlg').addEventListener('cancel', (e) => { e.preventDefault(); finishAsk(null); }); // Esc / back gesture
+
+function ask(title, bodyHtml, okLabel = 'OK', danger = false) {
+  finishAsk(null); // never stack dialogs: a still-open one counts as cancelled
+  const dlg = $('dlg');
+  $('dlg-title').textContent = title;
+  $('dlg-body').innerHTML = bodyHtml;
+  const ok = $('dlg-ok');
+  ok.textContent = okLabel;
+  ok.className = 'btn ' + (danger ? 'danger' : 'primary');
+  return new Promise((resolve) => {
+    pendingAsk = resolve;
+    dlg.showModal();
+    const first = dlg.querySelector('#dlg-body input, #dlg-body textarea');
+    if (first) setTimeout(() => first.focus(), 50);
+  });
+}
+
+/* ---------------- tabs ---------------- */
+
+const TITLES = { new: 'Nouvelle annonce', stock: 'Mon stock', replies: 'Réponses rapides', settings: 'Réglages' };
+function showTab(name) {
+  document.querySelectorAll('.tab').forEach((s) => s.classList.toggle('active', s.id === 'tab-' + name));
+  document.querySelectorAll('.tabbtn').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
+  $('screen-title').textContent = TITLES[name];
+  if (name === 'stock') renderStock();
+  if (name === 'replies') renderReplies();
+  if (name === 'settings') $('set-key').value = settings.apiKey;
+  window.scrollTo(0, 0);
+}
+document.querySelectorAll('.tabbtn').forEach((b) => b.addEventListener('click', () => showTab(b.dataset.tab)));
+
+/* ---------------- new listing: photos ---------------- */
+
+async function addFiles(fileList) {
+  const files = [...fileList].filter((f) => f.type.startsWith('image/'));
+  if (!files.length) return;
+  const room = MAX_PHOTOS - photos.length;
+  if (room <= 0) return toast(`Maximum ${MAX_PHOTOS} photos.`, true);
+  if (files.length > room) toast(`Seules ${room} photo(s) ajoutée(s) (max ${MAX_PHOTOS}).`);
+  for (const f of files.slice(0, room)) {
+    try {
+      const src = await Photos.decode(f);
+      const canvas = Photos.enhance(src, { autoFix: $('opt-autofix').checked });
+      photos.push({ src, canvas, url: Photos.scaled(canvas, 300).toDataURL('image/jpeg', 0.8) });
+    } catch {
+      toast('Une photo n’a pas pu être lue.', true);
+    }
+  }
+  if (photos.length) whiteCanvas = null;
+  renderStrip();
+}
+
+function renderStrip() {
+  $('photo-strip').innerHTML = photos.map((p, i) => `
+    <div class="thumb"><img src="${p.url}" alt="Photo ${i + 1}">
+      ${i === 0 ? '<span class="main">Principale</span>' : ''}
+      <button class="del" data-del="${i}" aria-label="Retirer la photo">✕</button></div>`).join('');
+  $('btn-generate').disabled = photos.length === 0;
+}
+
+$('photo-strip').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-del]');
+  if (!b) return;
+  const i = Number(b.dataset.del);
+  photos.splice(i, 1);
+  if (i === 0) whiteCanvas = null;
+  renderStrip();
+});
+for (const id of ['in-camera', 'in-gallery']) {
+  $(id).addEventListener('change', async (e) => { await addFiles(e.target.files); e.target.value = ''; });
+}
+$('opt-autofix').addEventListener('change', () => {
+  const autoFix = $('opt-autofix').checked;
+  photos = photos.map((p) => {
+    const canvas = Photos.enhance(p.src, { autoFix });
+    return { ...p, canvas, url: Photos.scaled(canvas, 300).toDataURL('image/jpeg', 0.8) };
+  });
+  whiteCanvas = null;
+  renderStrip();
+});
+
+/** Final canvases in order, with the white-background version of photo 1 if requested. */
+async function finalCanvases(onStatus) {
+  const list = photos.map((p) => p.canvas);
+  if ($('opt-whitebg').checked && list.length) {
+    if (!whiteCanvas) {
+      onStatus('Fond blanc… (1re fois : téléchargement ~40 Mo)');
+      try {
+        whiteCanvas = await Photos.whiteBackground(list[0]);
+      } catch {
+        toast('Fond blanc impossible, photo d’origine gardée.', true);
+        return list;
+      }
+    }
+    list[0] = whiteCanvas;
+  }
+  return list;
+}
+
+function setProgress(text) {
+  $('progress').hidden = !text;
+  $('progress-text').textContent = text || '';
+  $('btn-generate').disabled = !!text || photos.length === 0;
+}
+
+/* ---------------- new listing: AI + form ---------------- */
+
+const conditionSelect = $('f-condition');
+conditionSelect.innerHTML = AI.CONDITIONS.map((c) => `<option>${esc(c)}</option>`).join('');
+
+let lastListing = null;
+
+function fillForm(l) {
+  $('f-title').value = l.title || '';
+  $('f-description').value = l.description || '';
+  $('f-brand').value = l.brand || '';
+  $('f-size').value = l.size || '';
+  conditionSelect.value = AI.CONDITIONS.includes(l.condition) ? l.condition : 'Très bon état';
+  $('f-category').value = l.category || '';
+  $('f-keywords').value = (l.keywords || []).join(', ');
+  $('f-price').value = l.priceQuick ? String(l.priceQuick) : '';
+  $('price-range').innerHTML = l.priceQuick
+    ? `<button class="btn small" data-price="${l.priceQuick}">Vente rapide ${l.priceQuick} €</button>
+       <button class="btn small" data-price="${l.priceMax}">Max ${l.priceMax} €</button>`
+    : '';
+  $('price-reason').textContent = l.priceReason ? l.priceReason + ' Vérifiez 2-3 annonces similaires sur Vinted.' : '';
+  $('tips').hidden = !l.photoTips;
+  $('tips').textContent = l.photoTips ? '💡 ' + l.photoTips : '';
+  updateTitleCount();
+  $('step-photos').hidden = true;
+  $('step-result').hidden = false;
+  window.scrollTo(0, 0);
+}
+
+function updateTitleCount() {
+  const n = $('f-title').value.length;
+  $('title-count').textContent = `${n}/${AI.TITLE_MAX}`;
+}
+$('f-title').addEventListener('input', updateTitleCount);
+$('price-range').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-price]');
+  if (b) $('f-price').value = b.dataset.price;
+});
+
+$('btn-generate').addEventListener('click', async () => {
+  if (!settings.apiKey) {
+    toast('Ajoutez d’abord la clé IA dans Réglages.', true);
+    return showTab('settings');
+  }
+  try {
+    const canvases = await finalCanvases(setProgress);
+    setProgress('Préparation des photos…');
+    const images = canvases.slice(0, AI_PHOTOS).map((c) => ({ mime: 'image/jpeg', data: Photos.toBase64(Photos.scaled(c, Photos.AI_LONG_SIDE)) }));
+    setProgress('L’IA rédige l’annonce… (10-20 s)');
+    lastListing = await AI.generateListing({ apiKey: settings.apiKey, images, hint: $('in-hint').value.trim() });
+    fillForm(lastListing);
+  } catch (e) {
+    toast(e.message || 'Erreur inattendue.', true);
+  } finally {
+    setProgress('');
+  }
+});
+
+$('btn-manual').addEventListener('click', () => {
+  lastListing = null;
+  fillForm({ condition: 'Très bon état' });
+});
+
+document.querySelectorAll('[data-copy]').forEach((b) =>
+  b.addEventListener('click', () => copy($(b.dataset.copy).value)));
+
+$('btn-copy-all').addEventListener('click', () =>
+  copy(Store.listingText({ title: $('f-title').value, description: $('f-description').value }), 'Titre + description copiés'));
+
+$('btn-save-photos').addEventListener('click', async () => {
+  if (!photos.length) return toast('Aucune photo.', true);
+  try {
+    setProgress('Préparation des photos…');
+    const canvases = await finalCanvases(setProgress);
+    const blobs = await Promise.all(canvases.map((c) => Photos.toBlob(c)));
+    const res = await Photos.savePhotos(blobs, 'vinted-' + new Date().toISOString().slice(0, 10));
+    if (res === 'downloaded') toast('Photos téléchargées ✓');
+  } catch (e) {
+    toast(e.message || 'Enregistrement impossible.', true);
+  } finally {
+    setProgress('');
+  }
+});
+
+$('btn-add-stock').addEventListener('click', async () => {
+  let thumb = '';
+  if (photos.length) {
+    const first = $('opt-whitebg').checked && whiteCanvas ? whiteCanvas : photos[0].canvas;
+    thumb = Photos.scaled(first, Photos.THUMB_LONG_SIDE).toDataURL('image/jpeg', 0.7);
+  }
+  try {
+    state = Store.addItem(state, {
+      title: $('f-title').value,
+      description: $('f-description').value,
+      brand: $('f-brand').value,
+      size: $('f-size').value,
+      condition: conditionSelect.value,
+      category: $('f-category').value,
+      keywords: $('f-keywords').value.split(',').map((s) => s.trim()).filter(Boolean),
+      price: $('f-price').value,
+      cost: $('in-cost').value,
+      thumb,
+    });
+  } catch (e) {
+    return toast(e.message, true);
+  }
+  persist();
+  toast('Ajouté au stock ✓');
+  resetNew();
+});
+
+function resetNew() {
+  photos = [];
+  whiteCanvas = null;
+  lastListing = null;
+  $('in-hint').value = '';
+  $('in-cost').value = '';
+  renderStrip();
+  $('step-result').hidden = true;
+  $('step-photos').hidden = false;
+  window.scrollTo(0, 0);
+}
+$('btn-restart').addEventListener('click', async () => {
+  if (await ask('Recommencer ?', '<p class="hint">L’annonce en cours sera effacée.</p>', 'Recommencer', true)) resetNew();
+});
+
+/* ---------------- stock ---------------- */
+
+function renderBadge() {
+  const n = Store.stats(state).toRelist;
+  const b = $('badge-relist');
+  b.hidden = n === 0;
+  b.textContent = n;
+}
+
+function renderStock() {
+  const now = new Date();
+  const st = Store.stats(state, now);
+  $('stats').innerHTML = `
+    <div class="stat"><b>${st.online}</b><span>en ligne · ${Store.formatEuro(st.stockValue)}</span></div>
+    <div class="stat"><b>${st.soldThisMonth}</b><span>vendus ce mois</span></div>
+    <div class="stat"><b>${Store.formatEuro(st.revenueThisMonth)}</b><span>encaissé ce mois · bénéfice ${Store.formatEuro(st.profitThisMonth)}</span></div>
+    <div class="stat"><b>${st.avgDaysToSell === null ? '–' : st.avgDaysToSell + ' j'}</b><span>délai moyen de vente</span></div>`;
+
+
+  document.querySelectorAll('#stock-filter .chip').forEach((c) => c.classList.toggle('active', c.dataset.filter === stockFilter));
+  const items = Store.sortedItems(state, now).filter((it) =>
+    stockFilter === 'all' ? true
+    : stockFilter === 'relist' ? Store.needsRelist(it, now)
+    : it.status === stockFilter);
+
+  $('stock-list').innerHTML = items.length ? items.map((it) => {
+    const stale = Store.needsRelist(it, now);
+    const days = Store.daysOnline(it, now);
+    const meta = it.status === 'sold'
+      ? `<span class="soldtag">Vendu ${Store.formatEuro(it.salePrice)}</span> · bénéfice ${Store.formatEuro(Store.profit(it))}`
+      : `${Store.formatEuro(it.price)} · ${days} j en ligne${stale ? ' · <span class="flag">à reposter ou baisser</span>' : ''}`;
+    const acts = it.status === 'sold'
+      ? `<button class="btn small" data-act="unsold" data-id="${it.id}">Annuler la vente</button>
+         <button class="btn small danger" data-act="delete" data-id="${it.id}">Supprimer</button>`
+      : `<button class="btn small primary" data-act="sold" data-id="${it.id}">Vendu</button>
+         <button class="btn small" data-act="relist" data-id="${it.id}">Reposté</button>
+         <button class="btn small" data-act="copy" data-id="${it.id}">⧉ Texte</button>
+         <button class="btn small danger" data-act="delete" data-id="${it.id}" aria-label="Supprimer">🗑</button>`;
+    return `<div class="item${stale ? ' stale' : ''}">
+      ${it.thumb ? `<img src="${it.thumb}" alt="">` : '<div class="noimg"></div>'}
+      <div><div class="t">${esc(it.title)}</div>
+        <div class="meta">${esc([it.brand, it.size].filter(Boolean).join(' · '))}<br>${meta}</div>
+        <div class="acts">${acts}</div></div></div>`;
+  }).join('') : `<div class="empty">${stockFilter === 'relist' ? 'Rien à reposter 👍' : 'Aucun article ici.'}</div>`;
+}
+
+$('stock-filter').addEventListener('click', (e) => {
+  const c = e.target.closest('[data-filter]');
+  if (!c) return;
+  stockFilter = c.dataset.filter;
+  renderStock();
+});
+
+$('stock-list').addEventListener('click', async (e) => {
+  const b = e.target.closest('[data-act]');
+  if (!b) return;
+  const it = state.items.find((x) => x.id === b.dataset.id);
+  if (!it) return;
+  try {
+    if (b.dataset.act === 'copy') {
+      return copy(Store.listingText(it), 'Texte de l’annonce copié');
+    }
+    if (b.dataset.act === 'sold') {
+      const v = await ask('Article vendu', `
+        <p class="hint">${esc(it.title)}</p>
+        <label class="field">Prix de vente (€)<input name="salePrice" type="text" inputmode="decimal" value="${esc(String(it.price).replace('.', ','))}"></label>
+        <label class="field">Frais d’envoi payés par vous (€)<input name="shippingCost" type="text" inputmode="decimal" value="0"></label>`, 'Valider');
+      if (!v) return;
+      state = Store.markSold(state, it.id, v);
+      toast('Bravo, vente enregistrée ✓');
+    } else if (b.dataset.act === 'relist') {
+      const v = await ask('Annonce reposée', `
+        <p class="hint">Supprimez l’ancienne annonce sur Vinted et republiez-la (le texte est copié). Les nouvelles annonces sont mieux mises en avant.</p>
+        <label class="field">Nouveau prix (€)<input name="price" type="text" inputmode="decimal" value="${esc(String(it.price).replace('.', ','))}"></label>`, 'C’est fait');
+      if (!v) return;
+      state = Store.relist(state, it.id, new Date(), v.price);
+      await copy(Store.listingText(it), 'Texte copié');
+    } else if (b.dataset.act === 'unsold') {
+      state = Store.unmarkSold(state, it.id);
+    } else if (b.dataset.act === 'delete') {
+      if (!(await ask('Supprimer ?', `<p class="hint">« ${esc(it.title)} » sera retiré de votre stock (pas de Vinted).</p>`, 'Supprimer', true))) return;
+      state = Store.removeItem(state, it.id);
+    }
+    persist();
+    renderStock();
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+/* ---------------- replies ---------------- */
+
+function renderReplies() {
+  $('reply-list').innerHTML = replies.map((r) => `
+    <div class="reply">
+      <div class="rl"><span class="copy-area" data-copy-reply="${esc(r.id)}">${esc(r.label)}</span>
+        <button class="btn small" data-edit-reply="${esc(r.id)}">Modifier</button></div>
+      <div class="rt copy-area" data-copy-reply="${esc(r.id)}">${esc(r.text)}</div>
+    </div>`).join('') || '<div class="empty">Aucune réponse.</div>';
+}
+
+async function editReply(r) {
+  const v = await ask(r ? 'Modifier la réponse' : 'Nouvelle réponse', `
+    <label class="field">Nom<input name="label" type="text" value="${esc(r ? r.label : '')}" required></label>
+    <label class="field">Texte<textarea name="text" rows="5" required>${esc(r ? r.text : '')}</textarea></label>
+    ${r ? '<label class="switch"><input type="checkbox" name="delete"> <span>Supprimer cette réponse</span></label>' : ''}`, 'Enregistrer');
+  if (!v) return;
+  try {
+    replies = v.delete ? Replies.deleteReply(replies, r.id) : Replies.upsertReply(replies, { id: r && r.id, label: v.label, text: v.text });
+    Replies.saveReplies(localStorage, replies);
+    renderReplies();
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+$('reply-list').addEventListener('click', (e) => {
+  const c = e.target.closest('[data-copy-reply]');
+  if (c) {
+    const r = replies.find((x) => x.id === c.dataset.copyReply);
+    return r && copy(r.text, 'Réponse copiée');
+  }
+  const ed = e.target.closest('[data-edit-reply]');
+  if (ed) editReply(replies.find((x) => x.id === ed.dataset.editReply));
+});
+$('btn-add-reply').addEventListener('click', () => editReply(null));
+
+/* ---------------- settings ---------------- */
+
+$('btn-show-key').addEventListener('click', () => {
+  const i = $('set-key');
+  i.type = i.type === 'password' ? 'text' : 'password';
+});
+$('btn-test-key').addEventListener('click', async () => {
+  settings.apiKey = $('set-key').value.trim();
+  saveSettings();
+  const b = $('btn-test-key');
+  b.disabled = true;
+  b.textContent = 'Test…';
+  try {
+    await AI.testKey(settings.apiKey);
+    toast('Clé valide ✓ Vous pouvez créer des annonces.');
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    b.disabled = false;
+    b.textContent = 'Enregistrer et tester';
+  }
+});
+
+$('btn-export').addEventListener('click', () => {
+  const data = { app: 'vinted-helper', exportedAt: new Date().toISOString(), state, replies };
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: 'application/json' }));
+  a.download = `vinted-helper-sauvegarde-${new Date().toISOString().slice(0, 10)}.json`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  toast('Sauvegarde téléchargée ✓');
+});
+
+$('in-import').addEventListener('change', async (e) => {
+  const f = e.target.files[0];
+  e.target.value = '';
+  if (!f) return;
+  try {
+    const text = await f.text();
+    const restored = Store.parseBackup(text);
+    if (!(await ask('Restaurer ?', `<p class="hint">${restored.items.length} article(s). Votre stock actuel sera remplacé.</p>`, 'Restaurer', true))) return;
+    state = restored;
+    const data = JSON.parse(text);
+    if (Array.isArray(data.replies)) {
+      replies = data.replies;
+      Replies.saveReplies(localStorage, replies);
+    }
+    persist();
+    toast('Sauvegarde restaurée ✓');
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+/* ---------------- boot ---------------- */
+
+renderStrip();
+renderBadge();
+if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
+  navigator.serviceWorker.register('sw.js').catch(() => {});
+}

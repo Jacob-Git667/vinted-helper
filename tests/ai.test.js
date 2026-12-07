@@ -1,0 +1,96 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import * as AI from '../js/ai.js';
+
+const img = [{ mime: 'image/jpeg', data: 'AAAA' }];
+const apiReply = (obj) => ({ candidates: [{ content: { parts: [{ text: JSON.stringify(obj) }] } }] });
+const good = {
+  title: 'Blazer Zara noir taille M',
+  description: 'Blazer en bon état.\nEnvoi rapide et soigné.',
+  brand: 'Zara', size: 'M', condition: 'Très bon état', category: 'Femmes > Vêtements > Vestes',
+  keywords: ['blazer', 'Zara', 'zara', 'noir'], priceQuick: 12.4, priceMax: 18,
+};
+const res = (status, body) => ({
+  ok: status >= 200 && status < 300,
+  status,
+  json: async () => body,
+  text: async () => (typeof body === 'string' ? body : JSON.stringify(body)),
+});
+
+test('buildRequest puts images before prompt and asks for JSON', () => {
+  const r = AI.buildRequest(img, 'taille 38');
+  const parts = r.contents[0].parts;
+  assert.equal(parts[0].inline_data.mime_type, 'image/jpeg');
+  assert.match(parts.at(-1).text, /taille 38/);
+  assert.equal(r.generationConfig.responseMimeType, 'application/json');
+  assert.throws(() => AI.buildRequest([]), /photo/);
+});
+
+test('parseListing normalises prices, keywords and condition', () => {
+  const out = AI.parseListing(apiReply({ ...good, priceQuick: 30, priceMax: 20, condition: 'Comme neuf' }));
+  assert.equal(out.priceQuick, 20);
+  assert.equal(out.priceMax, 30);
+  assert.equal(out.condition, 'Bon état');
+  assert.deepEqual(out.keywords, ['blazer', 'zara', 'noir']);
+  assert.equal(AI.parseListing(apiReply(good)).priceQuick, 12);
+});
+
+test('parseListing truncates long titles on a word boundary', () => {
+  const out = AI.parseListing(apiReply({ ...good, title: 'Robe longue fleurie '.repeat(6) }));
+  assert.ok(out.title.length <= AI.TITLE_MAX);
+  assert.ok(!out.title.endsWith(' '));
+});
+
+test('parseListing tolerates code fences, rejects junk and empty', () => {
+  const fenced = { candidates: [{ content: { parts: [{ text: '```json\n' + JSON.stringify(good) + '\n```' }] } }] };
+  assert.equal(AI.parseListing(fenced).brand, 'Zara');
+  assert.throws(() => AI.parseListing({ candidates: [{ content: { parts: [{ text: 'hello' }] } }] }), /illisible/);
+  assert.throws(() => AI.parseListing({}), /vide/);
+  assert.throws(() => AI.parseListing({ promptFeedback: { blockReason: 'SAFETY' } }), /refusée/);
+  assert.throws(() => AI.parseListing(apiReply({ ...good, title: '' })), /titre/);
+});
+
+test('parseListing defaults brand and minimum price', () => {
+  const out = AI.parseListing(apiReply({ ...good, brand: '', priceQuick: 0, priceMax: -3 }));
+  assert.equal(out.brand, 'Sans marque');
+  assert.equal(out.priceQuick, 1);
+  assert.equal(out.priceMax, 1);
+});
+
+test('generateListing sends key in header and returns model used', async () => {
+  let seen;
+  const fetchImpl = async (url, opts) => { seen = { url, opts }; return res(200, apiReply(good)); };
+  const out = await AI.generateListing({ apiKey: ' k123 ', images: img, fetchImpl });
+  assert.equal(out.model, AI.DEFAULT_MODELS[0]);
+  assert.equal(seen.opts.headers['x-goog-api-key'], 'k123');
+  assert.ok(!seen.url.includes('k123'), 'key must not be in the URL');
+});
+
+test('generateListing falls back to next model on quota, stops on bad key', async () => {
+  const calls = [];
+  const quotaThenOk = async (url) => { calls.push(url); return calls.length === 1 ? res(429, 'quota') : res(200, apiReply(good)); };
+  const out = await AI.generateListing({ apiKey: 'k', images: img, fetchImpl: quotaThenOk });
+  assert.equal(out.model, AI.DEFAULT_MODELS[1]);
+
+  let n = 0;
+  const badKey = async () => { n++; return res(400, 'API key not valid'); };
+  await assert.rejects(AI.generateListing({ apiKey: 'k', images: img, fetchImpl: badKey }), /Clé IA invalide/);
+  assert.equal(n, 1);
+
+  const allQuota = async () => res(429, 'quota');
+  await assert.rejects(AI.generateListing({ apiKey: 'k', images: img, fetchImpl: allQuota }), /Quota/);
+});
+
+test('testKey hits the models list with header auth', async () => {
+  let url;
+  assert.equal(await AI.testKey('k', async (u) => { url = u; return res(200, {}); }), true);
+  assert.match(url, /\/v1beta\/models\?pageSize=1$/);
+  await assert.rejects(AI.testKey('k', async () => res(400, 'API key not valid')), /invalide/);
+  await assert.rejects(AI.testKey(' '), /Collez/);
+});
+
+test('generateListing reports missing key and offline', async () => {
+  await assert.rejects(AI.generateListing({ apiKey: '', images: img }), /clé IA/);
+  const offline = async () => { throw new TypeError('Failed to fetch'); };
+  await assert.rejects(AI.generateListing({ apiKey: 'k', images: img, fetchImpl: offline }), /connexion/);
+});

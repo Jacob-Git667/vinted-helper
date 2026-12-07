@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0f1115">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Vinted Helper">
+  <title>Vinted Helper</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icons/icon-192.png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar"><h1 id="screen-title">Nouvelle annonce</h1></header>
+
+  <main>
+    <!-- NEW LISTING -->
+    <section id="tab-new" class="tab active">
+      <div id="step-photos">
+        <div class="photo-actions">
+          <label class="btn primary big">📷 Prendre une photo
+            <input id="in-camera" type="file" accept="image/*" capture="environment" hidden>
+          </label>
+          <label class="btn big">🖼️ Galerie
+            <input id="in-gallery" type="file" accept="image/*" multiple hidden>
+          </label>
+        </div>
+        <p class="hint">1 à 8 photos. La 1re = photo principale. Pensez à l’étiquette (marque, taille).</p>
+        <div id="photo-strip" class="strip"></div>
+
+        <div class="card">
+          <label class="switch"><input id="opt-autofix" type="checkbox" checked> <span>Améliorer la lumière automatiquement</span></label>
+          <label class="switch"><input id="opt-whitebg" type="checkbox"> <span>Fond blanc (1re photo, plus lent)</span></label>
+        </div>
+
+        <label class="field">Infos utiles (facultatif)
+          <textarea id="in-hint" rows="2" placeholder="ex. taille 38, porté 2 fois, petit fil tiré au dos"></textarea>
+        </label>
+        <label class="field">Prix payé à l’achat (facultatif)
+          <input id="in-cost" type="text" inputmode="decimal" placeholder="0">
+        </label>
+
+        <button id="btn-generate" class="btn primary big full" disabled>✨ Créer l’annonce</button>
+        <button id="btn-manual" class="btn link full">Remplir sans l’IA</button>
+        <div id="progress" class="progress" hidden><div class="spinner"></div><span id="progress-text">…</span></div>
+      </div>
+
+      <div id="step-result" hidden>
+        <div id="tips" class="notice" hidden></div>
+        <div class="field-row">
+          <label class="field grow">Titre <small id="title-count"></small>
+            <input id="f-title" type="text" maxlength="100">
+          </label>
+          <button class="btn icon" data-copy="f-title" aria-label="Copier le titre">⧉</button>
+        </div>
+        <div class="field-row">
+          <label class="field grow">Description
+            <textarea id="f-description" rows="7"></textarea>
+          </label>
+          <button class="btn icon" data-copy="f-description" aria-label="Copier la description">⧉</button>
+        </div>
+        <div class="grid2">
+          <label class="field">Marque <input id="f-brand" type="text"></label>
+          <label class="field">Taille <input id="f-size" type="text"></label>
+        </div>
+        <label class="field">État
+          <select id="f-condition"></select>
+        </label>
+        <label class="field">Catégorie <input id="f-category" type="text"></label>
+        <label class="field">Mots-clés (à mettre en fin de description si vous voulez)
+          <input id="f-keywords" type="text">
+        </label>
+        <div class="card price-card">
+          <label class="field">Prix de vente (€)
+            <input id="f-price" type="text" inputmode="decimal">
+          </label>
+          <div id="price-range" class="price-range"></div>
+          <p id="price-reason" class="hint"></p>
+        </div>
+
+        <button id="btn-copy-all" class="btn big full">⧉ Copier titre + description</button>
+        <button id="btn-save-photos" class="btn big full">⬇️ Enregistrer les photos</button>
+        <button id="btn-add-stock" class="btn primary big full">✅ Ajouter à mon stock</button>
+        <button id="btn-restart" class="btn link full">Recommencer</button>
+      </div>
+    </section>
+
+    <!-- STOCK -->
+    <section id="tab-stock" class="tab">
+      <div id="stats" class="stats"></div>
+      <div class="chips" id="stock-filter">
+        <button class="chip active" data-filter="online">En ligne</button>
+        <button class="chip" data-filter="relist">À reposter</button>
+        <button class="chip" data-filter="sold">Vendus</button>
+        <button class="chip" data-filter="all">Tout</button>
+      </div>
+      <div id="stock-list" class="list"></div>
+    </section>
+
+    <!-- REPLIES -->
+    <section id="tab-replies" class="tab">
+      <p class="hint">Touchez une réponse pour la copier, puis collez-la dans Vinted.</p>
+      <div id="reply-list" class="list"></div>
+      <button id="btn-add-reply" class="btn full">＋ Nouvelle réponse</button>
+    </section>
+
+    <!-- SETTINGS -->
+    <section id="tab-settings" class="tab">
+      <div class="card">
+        <h2>Clé IA (Google Gemini, gratuite)</h2>
+        <p class="hint">Créez-la sur <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a>, puis collez-la ici. Elle reste sur ce téléphone.</p>
+        <div class="field-row">
+          <input id="set-key" type="password" autocomplete="off" placeholder="AIza…" class="grow">
+          <button id="btn-show-key" class="btn icon" aria-label="Afficher la clé">👁</button>
+        </div>
+        <button id="btn-test-key" class="btn full">Enregistrer et tester</button>
+      </div>
+      <div class="card">
+        <h2>Sauvegarde</h2>
+        <p class="hint">Vos données sont seulement sur ce téléphone. Faites une sauvegarde de temps en temps.</p>
+        <button id="btn-export" class="btn full">⬇️ Exporter une sauvegarde</button>
+        <label class="btn full">⬆️ Restaurer une sauvegarde
+          <input id="in-import" type="file" accept="application/json,.json" hidden>
+        </label>
+      </div>
+      <p class="hint center">Vinted Helper · ne touche jamais à votre compte Vinted</p>
+    </section>
+  </main>
+
+  <nav class="tabbar">
+    <button class="tabbtn active" data-tab="new"><span>＋</span>Annonce</button>
+    <button class="tabbtn" data-tab="stock"><span>👗</span>Stock<b id="badge-relist" class="badge" hidden></b></button>
+    <button class="tabbtn" data-tab="replies"><span>💬</span>Réponses</button>
+    <button class="tabbtn" data-tab="settings"><span>⚙️</span>Réglages</button>
+  </nav>
+
+  <dialog id="dlg">
+    <form method="dialog" id="dlg-form">
+      <h2 id="dlg-title"></h2>
+      <div id="dlg-body"></div>
+      <div class="dlg-actions">
+        <button value="cancel" class="btn" formnovalidate>Annuler</button>
+        <button value="ok" class="btn primary" id="dlg-ok">OK</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

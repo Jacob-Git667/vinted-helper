@@ -1,0 +1,4 @@
+node_modules/
+.claude/
+*.log
+vinted-helper-sauvegarde-*.json
