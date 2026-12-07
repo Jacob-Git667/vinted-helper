@@ -18,9 +18,11 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 let state = Store.load(localStorage);
 let replies = Replies.loadReplies(localStorage);
 let settings = loadSettings();
-/** @type {{src: ImageBitmap|HTMLImageElement, canvas: HTMLCanvasElement, url: string}[]} */
+/** Photos as small JPEG Blobs only (see the memory rule in photos.js).
+ * @type {{base: Blob, out: Blob, thumb: string}[]} */
 let photos = [];
-let whiteCanvas = null; // cached white-background version of photo 1
+let whiteBlob = null; // cached white-background version of photo 1
+const BUSY_KEY = 'vh_busy'; // set during heavy work; if still set at boot, the phone killed the page
 let stockFilter = 'online';
 
 /* ---------------- helpers ---------------- */
@@ -117,30 +119,37 @@ document.querySelectorAll('.tabbtn').forEach((b) => b.addEventListener('click', 
 /* ---------------- new listing: photos ---------------- */
 
 async function addFiles(fileList) {
-  const files = [...fileList].filter((f) => f.type.startsWith('image/'));
+  const files = [...fileList].filter((f) => !f.type || f.type.startsWith('image/'));
   if (!files.length) return;
   const room = MAX_PHOTOS - photos.length;
   if (room <= 0) return toast(`Maximum ${MAX_PHOTOS} photos.`, true);
   if (files.length > room) toast(`Seules ${room} photo(s) ajoutée(s) (max ${MAX_PHOTOS}).`);
-  for (const f of files.slice(0, room)) {
-    try {
-      const src = await Photos.decode(f);
-      const canvas = Photos.enhance(src, { autoFix: $('opt-autofix').checked });
-      photos.push({ src, canvas, url: Photos.scaled(canvas, 300).toDataURL('image/jpeg', 0.8) });
-    } catch {
-      toast('Une photo n’a pas pu être lue.', true);
+  showError('');
+  setProgress('Lecture des photos…');
+  markBusy('lecture des photos');
+  try {
+    for (const f of files.slice(0, room)) {
+      try {
+        photos.push(await Photos.processFile(f, $('opt-autofix').checked));
+        renderStrip();
+      } catch (e) {
+        showError('Une photo n’a pas pu être lue (' + (e && e.message ? e.message : 'format inconnu') + ').');
+      }
     }
+  } finally {
+    clearBusy();
+    setProgress('');
   }
-  if (photos.length) whiteCanvas = null;
+  whiteBlob = null;
   renderStrip();
 }
 
 function renderStrip() {
   $('photo-strip').innerHTML = photos.map((p, i) => `
-    <div class="thumb"><img src="${p.url}" alt="Photo ${i + 1}">
+    <div class="thumb"><img src="${p.thumb}" alt="Photo ${i + 1}">
       ${i === 0 ? '<span class="main">Principale</span>' : ''}
       <button class="del" data-del="${i}" aria-label="Retirer la photo">✕</button></div>`).join('');
-  $('btn-generate').disabled = photos.length === 0;
+  $('btn-generate').disabled = photos.length === 0 || !$('progress').hidden;
 }
 
 $('photo-strip').addEventListener('click', (e) => {
@@ -148,36 +157,46 @@ $('photo-strip').addEventListener('click', (e) => {
   if (!b) return;
   const i = Number(b.dataset.del);
   photos.splice(i, 1);
-  if (i === 0) whiteCanvas = null;
+  if (i === 0) whiteBlob = null;
   renderStrip();
 });
 for (const id of ['in-camera', 'in-gallery']) {
-  $(id).addEventListener('change', async (e) => { await addFiles(e.target.files); e.target.value = ''; });
+  $(id).addEventListener('change', async (e) => { const files = [...e.target.files]; e.target.value = ''; await addFiles(files); });
 }
-$('opt-autofix').addEventListener('change', () => {
+$('opt-autofix').addEventListener('change', async () => {
   const autoFix = $('opt-autofix').checked;
-  photos = photos.map((p) => {
-    const canvas = Photos.enhance(p.src, { autoFix });
-    return { ...p, canvas, url: Photos.scaled(canvas, 300).toDataURL('image/jpeg', 0.8) };
-  });
-  whiteCanvas = null;
+  setProgress('Mise à jour des photos…');
+  try {
+    for (let i = 0; i < photos.length; i++) photos[i] = { ...photos[i], ...(await Photos.reprocess(photos[i].base, autoFix)) };
+  } catch (e) {
+    showError(e.message);
+  } finally {
+    setProgress('');
+  }
+  whiteBlob = null;
   renderStrip();
 });
 
-/** Final canvases in order, with the white-background version of photo 1 if requested. */
-async function finalCanvases(onStatus) {
-  const list = photos.map((p) => p.canvas);
+if (Photos.isIOS()) {
+  // The background-removal model needs more memory than iPhone Safari allows a page.
+  $('opt-whitebg').checked = false;
+  $('opt-whitebg').closest('label').hidden = true;
+}
+
+/** Final photo Blobs in order, with the white-background version of photo 1 if requested. */
+async function finalPhotos(onStatus) {
+  const list = photos.map((p) => p.out);
   if ($('opt-whitebg').checked && list.length) {
-    if (!whiteCanvas) {
+    if (!whiteBlob) {
       onStatus('Fond blanc… (1re fois : téléchargement ~40 Mo)');
       try {
-        whiteCanvas = await Photos.whiteBackground(list[0]);
+        whiteBlob = await Photos.whiteBackground(list[0]);
       } catch {
         toast('Fond blanc impossible, photo d’origine gardée.', true);
         return list;
       }
     }
-    list[0] = whiteCanvas;
+    list[0] = whiteBlob;
   }
   return list;
 }
@@ -186,6 +205,21 @@ function setProgress(text) {
   $('progress').hidden = !text;
   $('progress-text').textContent = text || '';
   $('btn-generate').disabled = !!text || photos.length === 0;
+}
+
+/** Error that stays visible until the next action (a toast is too easy to miss). */
+function showError(msg) {
+  const box = $('gen-error');
+  box.hidden = !msg;
+  box.textContent = msg ? '⚠️ ' + msg : '';
+  if (msg) box.scrollIntoView({ block: 'center', behavior: 'smooth' });
+}
+
+function markBusy(what) {
+  try { localStorage.setItem(BUSY_KEY, JSON.stringify({ what, at: Date.now() })); } catch { /* ignore */ }
+}
+function clearBusy() {
+  try { localStorage.removeItem(BUSY_KEY); } catch { /* ignore */ }
 }
 
 /* ---------------- new listing: AI + form ---------------- */
@@ -232,16 +266,20 @@ $('btn-generate').addEventListener('click', async () => {
     toast('Ajoutez d’abord la clé IA dans Réglages.', true);
     return showTab('settings');
   }
+  showError('');
+  markBusy('création de l’annonce');
   try {
-    const canvases = await finalCanvases(setProgress);
+    const finals = await finalPhotos(setProgress);
     setProgress('Préparation des photos…');
-    const images = canvases.slice(0, AI_PHOTOS).map((c) => ({ mime: 'image/jpeg', data: Photos.toBase64(Photos.scaled(c, Photos.AI_LONG_SIDE)) }));
-    setProgress('L’IA rédige l’annonce… (10-20 s)');
+    const images = [];
+    for (const b of finals.slice(0, AI_PHOTOS)) images.push(await Photos.aiImage(b));
+    setProgress('L’IA rédige l’annonce… (10-30 s)');
     lastListing = await AI.generateListing({ apiKey: settings.apiKey, images, hint: $('in-hint').value.trim() });
     fillForm(lastListing);
   } catch (e) {
-    toast(e.message || 'Erreur inattendue.', true);
+    showError(e && e.message ? e.message : 'Erreur inattendue : ' + String(e));
   } finally {
+    clearBusy();
     setProgress('');
   }
 });
@@ -261,8 +299,7 @@ $('btn-save-photos').addEventListener('click', async () => {
   if (!photos.length) return toast('Aucune photo.', true);
   try {
     setProgress('Préparation des photos…');
-    const canvases = await finalCanvases(setProgress);
-    const blobs = await Promise.all(canvases.map((c) => Photos.toBlob(c)));
+    const blobs = await finalPhotos(setProgress);
     const res = await Photos.savePhotos(blobs, 'vinted-' + new Date().toISOString().slice(0, 10));
     if (res === 'downloaded') toast('Photos téléchargées ✓');
   } catch (e) {
@@ -275,8 +312,8 @@ $('btn-save-photos').addEventListener('click', async () => {
 $('btn-add-stock').addEventListener('click', async () => {
   let thumb = '';
   if (photos.length) {
-    const first = $('opt-whitebg').checked && whiteCanvas ? whiteCanvas : photos[0].canvas;
-    thumb = Photos.scaled(first, Photos.THUMB_LONG_SIDE).toDataURL('image/jpeg', 0.7);
+    const first = $('opt-whitebg').checked && whiteBlob ? whiteBlob : photos[0].out;
+    try { thumb = await Photos.stockThumb(first); } catch { thumb = ''; }
   }
   try {
     state = Store.addItem(state, {
@@ -301,7 +338,8 @@ $('btn-add-stock').addEventListener('click', async () => {
 
 function resetNew() {
   photos = [];
-  whiteCanvas = null;
+  whiteBlob = null;
+  showError('');
   lastListing = null;
   $('in-hint').value = '';
   $('in-cost').value = '';
@@ -500,6 +538,15 @@ $('in-import').addEventListener('change', async (e) => {
 
 renderStrip();
 renderBadge();
+(() => {
+  // If the phone killed the page during heavy work, say so instead of failing silently.
+  let busy = null;
+  try { busy = JSON.parse(localStorage.getItem(BUSY_KEY) || 'null'); } catch { /* ignore */ }
+  clearBusy();
+  if (busy && Date.now() - busy.at < 10 * 60 * 1000) {
+    showError(`L’app a redémarré pendant « ${busy.what} » : le téléphone a manqué de mémoire. Fermez les autres onglets/apps et réessayez avec 2 à 4 photos.`);
+  }
+})();
 if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
   navigator.serviceWorker.register('sw.js').catch(() => {});
 }

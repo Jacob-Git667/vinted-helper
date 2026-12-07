@@ -1,12 +1,12 @@
 /**
  * Photo processing, fully on the phone (canvas). No upload except the small copy sent to the AI.
  *
- * enhance(): auto-levels (stretch the 0.5%..99.5% luminance range to 0..255, clamped so
+ * processFile(): auto-levels (stretch the 0.5%..99.5% luminance range to 0..255, clamped so
  * already-good photos barely change), mild brightness lift for dark shots,
  * crop landscape shots to Vinted's 3:4 portrait, resize to 1600px max.
  *
  * Pure helpers (computeLevels, buildLut, cropBox, fitSize) are unit-tested in Node;
- * the canvas functions run only in the browser.
+ * the canvas functions run only in the browser and follow the memory rule below.
  */
 
 export const OUTPUT_LONG_SIDE = 1600;
@@ -66,9 +66,14 @@ export function fitSize(w, h, max) {
   return { w: Math.round(w * s), h: Math.round(h * s) };
 }
 
-/* ---------------- browser-only below ---------------- */
+/* ---------------- browser-only below ----------------
+ * Memory rule (iPhone Safari reloads the page silently when a tab uses too much memory,
+ * and caps total canvas memory): never keep decoded full-resolution images or canvases.
+ * Each photo is held as two small JPEG Blobs; canvases exist only while a function runs
+ * and are released (width = height = 0) before it returns.
+ */
 
-/** Decode a File/Blob into an ImageBitmap (EXIF orientation applied). */
+/** Decode a File/Blob into an ImageBitmap or <img> (EXIF orientation applied by the browser). */
 export async function decode(file) {
   if (typeof createImageBitmap === 'function') {
     try { return await createImageBitmap(file, { imageOrientation: 'from-image' }); } catch { /* fall through */ }
@@ -90,21 +95,19 @@ function canvas(w, h) {
   return c;
 }
 
-/**
- * Enhance one photo. Returns a canvas at output size.
- * @param {ImageBitmap|HTMLImageElement} src
- * @param {{autoFix?:boolean}} opts
- */
-export function enhance(src, { autoFix = true } = {}) {
-  const sw = src.width, sh = src.height;
-  const box = cropBox(sw, sh);
-  const size = fitSize(box.w, box.h, OUTPUT_LONG_SIDE);
-  const c = canvas(size.w, size.h);
+/** Free a canvas's pixel memory now instead of waiting for GC (critical on iOS). */
+export function release(c) {
+  if (c) { c.width = 0; c.height = 0; }
+}
+
+function closeSource(src) {
+  if (src && typeof src.close === 'function') src.close();
+}
+
+/** Apply auto-levels to a canvas in place. */
+function autoLevels(c) {
   const ctx = c.getContext('2d', { willReadFrequently: true });
-  ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(src, box.x, box.y, box.w, box.h, 0, 0, size.w, size.h);
-  if (!autoFix) return c;
-  const data = ctx.getImageData(0, 0, size.w, size.h);
+  const data = ctx.getImageData(0, 0, c.width, c.height);
   const px = data.data;
   const hist = new Array(256).fill(0);
   for (let i = 0; i < px.length; i += 16) { // sample every 4th pixel
@@ -115,10 +118,9 @@ export function enhance(src, { autoFix = true } = {}) {
     px[i] = lut[px[i]]; px[i + 1] = lut[px[i + 1]]; px[i + 2] = lut[px[i + 2]];
   }
   ctx.putImageData(data, 0, 0);
-  return c;
 }
 
-/** Copy a canvas at a smaller size. */
+/** Copy a canvas at a smaller size (caller releases the result). */
 export function scaled(src, maxSide) {
   const s = fitSize(src.width, src.height, maxSide);
   const c = canvas(s.w, s.h);
@@ -133,31 +135,115 @@ export function toBlob(c, quality = 0.88) {
     c.toBlob((b) => (b ? resolve(b) : reject(new Error('Export photo impossible.'))), 'image/jpeg', quality));
 }
 
-/** Base64 JPEG (no data: prefix) for the AI request. */
-export function toBase64(c, quality = 0.8) {
-  return c.toDataURL('image/jpeg', quality).split(',')[1];
+/** Small preview as a data URL. */
+function thumbOf(c, size = 300) {
+  const t = scaled(c, size);
+  const url = t.toDataURL('image/jpeg', 0.75);
+  release(t);
+  return url;
+}
+
+/** Draw a Blob/File onto a fresh canvas, cropped to portrait and capped at OUTPUT_LONG_SIDE. */
+async function loadCanvas(blob, crop = true) {
+  const src = await decode(blob);
+  try {
+    const box = crop ? cropBox(src.width, src.height) : { x: 0, y: 0, w: src.width, h: src.height };
+    const size = fitSize(box.w, box.h, OUTPUT_LONG_SIDE);
+    const c = canvas(size.w, size.h);
+    const ctx = c.getContext('2d');
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(src, box.x, box.y, box.w, box.h, 0, 0, size.w, size.h);
+    return c;
+  } finally {
+    closeSource(src);
+  }
 }
 
 /**
- * Replace the background with white using @imgly/background-removal (runs on the phone,
- * downloads a ~40 MB model the first time, then cached by the browser).
- * @param {HTMLCanvasElement} c
- * @returns {Promise<HTMLCanvasElement>}
+ * Turn a camera/gallery file into a lightweight photo record.
+ * @returns {Promise<{base: Blob, out: Blob, thumb: string}>} base = cropped/resized original,
+ *   out = final photo (auto-fixed if asked), thumb = small preview.
  */
-export async function whiteBackground(c, onProgress) {
+export async function processFile(file, autoFix = true) {
+  const c = await loadCanvas(file, true);
+  try {
+    const base = await toBlob(c, 0.92);
+    if (autoFix) autoLevels(c);
+    const out = autoFix ? await toBlob(c, 0.88) : base;
+    return { base, out, thumb: thumbOf(c) };
+  } finally {
+    release(c);
+  }
+}
+
+/** Re-run the final photo from its base when the auto-fix option is toggled. */
+export async function reprocess(base, autoFix) {
+  if (!autoFix) {
+    const c = await loadCanvas(base, false);
+    try { return { out: base, thumb: thumbOf(c) }; } finally { release(c); }
+  }
+  const c = await loadCanvas(base, false);
+  try {
+    autoLevels(c);
+    return { out: await toBlob(c, 0.88), thumb: thumbOf(c) };
+  } finally {
+    release(c);
+  }
+}
+
+/** Base64 JPEG (no data: prefix) downscaled for the AI request. */
+export async function aiImage(blob) {
+  const c = await loadCanvas(blob, false);
+  const s = scaled(c, AI_LONG_SIDE);
+  release(c);
+  try {
+    return { mime: 'image/jpeg', data: s.toDataURL('image/jpeg', 0.8).split(',')[1] };
+  } finally {
+    release(s);
+  }
+}
+
+/** Small thumbnail data URL for the stock list. */
+export async function stockThumb(blob) {
+  const c = await loadCanvas(blob, false);
+  try {
+    const t = scaled(c, THUMB_LONG_SIDE);
+    const url = t.toDataURL('image/jpeg', 0.7);
+    release(t);
+    return url;
+  } finally {
+    release(c);
+  }
+}
+
+/** True on iPhone/iPad, where the in-browser background-removal model is too heavy. */
+export function isIOS() {
+  const ua = navigator.userAgent || '';
+  return /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+}
+
+/**
+ * Replace the background with white using @imgly/background-removal (runs on the device,
+ * downloads a ~40 MB model the first time, then cached by the browser). Not offered on iOS.
+ * @param {Blob} blob final photo
+ * @returns {Promise<Blob>}
+ */
+export async function whiteBackground(blob) {
   const mod = await import('https://cdn.jsdelivr.net/npm/@imgly/background-removal@1.7.0/+esm');
   const removeBackground = mod.removeBackground || mod.default;
-  const cutout = await removeBackground(await toBlob(c, 0.92), {
-    output: { format: 'image/png' },
-    progress: onProgress ? (key, cur, total) => onProgress(key, cur, total) : undefined,
-  });
+  const cutout = await removeBackground(blob, { output: { format: 'image/png' } });
   const img = await decode(cutout);
-  const out = canvas(c.width, c.height);
-  const ctx = out.getContext('2d');
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, out.width, out.height);
-  ctx.drawImage(img, 0, 0, out.width, out.height);
-  return out;
+  const out = canvas(img.width, img.height);
+  try {
+    const ctx = out.getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, out.width, out.height);
+    ctx.drawImage(img, 0, 0);
+    return await toBlob(out, 0.9);
+  } finally {
+    closeSource(img);
+    release(out);
+  }
 }
 
 /**
