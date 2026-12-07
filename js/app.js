@@ -8,7 +8,9 @@ import * as AI from './ai.js';
 import * as Photos from './photos.js';
 import * as Replies from './replies.js';
 
+export const APP_VERSION = 'v3';
 const SETTINGS_KEY = 'vh_settings_v1';
+const PHOTO_TIMEOUT_MS = 30000;
 const MAX_PHOTOS = 8;
 const AI_PHOTOS = 4; // photos sent to the AI (front, back, label, detail is enough)
 
@@ -130,7 +132,7 @@ async function addFiles(fileList) {
   try {
     for (const f of files.slice(0, room)) {
       try {
-        photos.push(await Photos.processFile(f, $('opt-autofix').checked));
+        photos.push(await AI.withTimeout(Photos.processFile(f, $('opt-autofix').checked), PHOTO_TIMEOUT_MS, 'lecture trop longue'));
         renderStrip();
       } catch (e) {
         showError('Une photo n’a pas pu être lue (' + (e && e.message ? e.message : 'format inconnu') + ').');
@@ -201,10 +203,29 @@ async function finalPhotos(onStatus) {
   return list;
 }
 
+let progressTimer = null;
+let progressStart = 0;
+let progressBase = '';
+/** Spinner with the current step and a live seconds counter, so a stuck step is visible. */
 function setProgress(text) {
+  progressBase = text || '';
   $('progress').hidden = !text;
-  $('progress-text').textContent = text || '';
   $('btn-generate').disabled = !!text || photos.length === 0;
+  if (!text) {
+    clearInterval(progressTimer);
+    progressTimer = null;
+    $('progress-text').textContent = '';
+    return;
+  }
+  if (!progressTimer) {
+    progressStart = Date.now();
+    progressTimer = setInterval(renderProgress, 1000);
+  }
+  renderProgress();
+}
+function renderProgress() {
+  const sec = Math.round((Date.now() - progressStart) / 1000);
+  $('progress-text').textContent = `${progressBase} ${sec} s`;
 }
 
 /** Error that stays visible until the next action (a toast is too easy to miss). */
@@ -272,9 +293,11 @@ $('btn-generate').addEventListener('click', async () => {
     const finals = await finalPhotos(setProgress);
     setProgress('Préparation des photos…');
     const images = [];
-    for (const b of finals.slice(0, AI_PHOTOS)) images.push(await Photos.aiImage(b));
-    setProgress('L’IA rédige l’annonce… (10-30 s)');
-    lastListing = await AI.generateListing({ apiKey: settings.apiKey, images, hint: $('in-hint').value.trim() });
+    for (const b of finals.slice(0, AI_PHOTOS)) images.push(await AI.withTimeout(Photos.aiImage(b), PHOTO_TIMEOUT_MS, 'Préparation des photos trop longue. Réessayez avec moins de photos.'));
+    lastListing = await AI.generateListing({
+      apiKey: settings.apiKey, images, hint: $('in-hint').value.trim(),
+      onModel: (m) => setProgress(`L’IA rédige l’annonce (${m.replace('gemini-', '')})…`),
+    });
     fillForm(lastListing);
   } catch (e) {
     showError(e && e.message ? e.message : 'Erreur inattendue : ' + String(e));
@@ -534,10 +557,76 @@ $('in-import').addEventListener('change', async (e) => {
   }
 });
 
+/* ---------------- diagnostic ---------------- */
+
+/** Self-test that pinpoints which step fails on her phone; output is meant to be screenshotted. */
+$('btn-diag').addEventListener('click', async () => {
+  const out = $('diag-out');
+  const btn = $('btn-diag');
+  const lines = [];
+  const log = (l) => { lines.push(l); out.textContent = lines.join('\n'); };
+  const step = async (label, fn) => {
+    const t0 = Date.now();
+    const idx = lines.length;
+    log(`… ${label}`);
+    const secs = () => ((Date.now() - t0) / 1000).toFixed(1);
+    try {
+      const r = await fn();
+      lines[idx] = `OK ${label} (${secs()} s)${r ? ' : ' + r : ''}`;
+      return true;
+    } catch (e) {
+      lines[idx] = `ÉCHEC ${label} (${secs()} s) : ${e && e.message ? e.message : e}`;
+      return false;
+    } finally {
+      out.textContent = lines.join('\n');
+    }
+  };
+  btn.disabled = true;
+  out.hidden = false;
+  $('btn-diag-copy').hidden = true;
+  const standalone = window.matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+  log(`Version ${APP_VERSION} · ${standalone ? 'app écran d’accueil' : 'navigateur'} · ${navigator.onLine ? 'en ligne' : 'HORS LIGNE'}`);
+  log(navigator.userAgent.replace(/^Mozilla\/5\.0 /, '').slice(0, 140));
+  log(`Clé : ${settings.apiKey ? settings.apiKey.slice(0, 4) + '…' + settings.apiKey.slice(-3) + ' (' + settings.apiKey.length + ' car.)' : 'AUCUNE'}`);
+
+  let sample = photos.length ? photos[0].out : null;
+  await step(sample ? 'Photo 1 (la vôtre)' : 'Photo test', async () => {
+    if (!sample) {
+      const c = document.createElement('canvas');
+      c.width = 3000; c.height = 4000;
+      const x = c.getContext('2d');
+      x.fillStyle = '#d8d2c8'; x.fillRect(0, 0, 3000, 4000);
+      x.fillStyle = '#1f3a6b'; x.fillRect(800, 900, 1400, 2000); x.fillRect(400, 900, 400, 900); x.fillRect(2200, 900, 400, 900);
+      const blob = await Photos.toBlob(c, 0.9);
+      Photos.release(c);
+      sample = (await AI.withTimeout(Photos.processFile(blob, true), PHOTO_TIMEOUT_MS, 'lecture trop longue')).out;
+    }
+    const img = await AI.withTimeout(Photos.aiImage(sample), PHOTO_TIMEOUT_MS, 'préparation trop longue');
+    return `${Math.round(img.data.length * 0.75 / 1024)} Ko envoyés`;
+  });
+  const keyOk = await step('Clé Gemini', () => AI.withTimeout(AI.testKey(settings.apiKey), 20000, 'pas de réponse en 20 s').then(() => 'valide'));
+  if (keyOk && sample) {
+    await step('Annonce IA', async () => {
+      const img = await Photos.aiImage(sample);
+      const r = await AI.generateListing({
+        apiKey: settings.apiKey, images: [img],
+        onModel: (m) => log(`  → essai ${m}`),
+        onAttempt: (a) => log(`  ← ${a.model} : ${a.status} en ${(a.ms / 1000).toFixed(1)} s${a.detail ? ' · ' + a.detail.replace(/\s+/g, ' ').slice(0, 160) : ''}`),
+      });
+      return `« ${r.title} » via ${r.model}`;
+    });
+  }
+  log('Fin. Faites une capture d’écran de ce cadre.');
+  btn.disabled = false;
+  $('btn-diag-copy').hidden = false;
+});
+$('btn-diag-copy').addEventListener('click', () => copy($('diag-out').textContent, 'Diagnostic copié'));
+
 /* ---------------- boot ---------------- */
 
 renderStrip();
 renderBadge();
+$('app-version').textContent = APP_VERSION;
 (() => {
   // If the phone killed the page during heavy work, say so instead of failing silently.
   let busy = null;

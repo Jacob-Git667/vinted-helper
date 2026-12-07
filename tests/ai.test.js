@@ -89,6 +89,34 @@ test('testKey hits the models list with header auth', async () => {
   await assert.rejects(AI.testKey(' '), /Collez/);
 });
 
+test('generateListing times out a hanging model, falls back, and logs attempts', async () => {
+  const log = [];
+  let n = 0;
+  const hangThenOk = (url, opts) => {
+    n++;
+    if (n === 1) return new Promise((_, reject) => opts.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))));
+    return Promise.resolve(res(200, apiReply(good)));
+  };
+  const out = await AI.generateListing({ apiKey: 'k', images: img, fetchImpl: hangThenOk, timeoutMs: 30, onAttempt: (a) => log.push(a) });
+  assert.equal(out.model, AI.DEFAULT_MODELS[1]);
+  assert.deepEqual(log.map((a) => a.status), ['timeout', 200]);
+
+  const hangForever = () => new Promise(() => {});
+  await assert.rejects(AI.generateListing({ apiKey: 'k', images: img, fetchImpl: hangForever, timeoutMs: 20 }), /ne répond pas/);
+});
+
+test('generateListing surfaces unreadable answers without trying other models', async () => {
+  let n = 0;
+  const junk = async () => { n++; return res(200, { candidates: [{ content: { parts: [{ text: 'not json' }] } }] }); };
+  await assert.rejects(AI.generateListing({ apiKey: 'k', images: img, fetchImpl: junk }), /illisible/);
+  assert.equal(n, 1);
+});
+
+test('withTimeout rejects slow promises and passes fast ones', async () => {
+  assert.equal(await AI.withTimeout(Promise.resolve(1), 50, 'slow'), 1);
+  await assert.rejects(AI.withTimeout(new Promise(() => {}), 10, 'trop lent'), /trop lent/);
+});
+
 test('generateListing reports missing key and offline', async () => {
   await assert.rejects(AI.generateListing({ apiKey: '', images: img }), /clé IA/);
   const offline = async () => { throw new TypeError('Failed to fetch'); };

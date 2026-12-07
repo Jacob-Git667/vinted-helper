@@ -170,33 +170,76 @@ export async function testKey(apiKey, fetchImpl = globalThis.fetch) {
   throw new Error(explainHttpError(res.status, await res.text().catch(() => '')).message);
 }
 
+/** Max wait for one model before giving up on it (free-tier calls with photos take 5-40 s). */
+export const MODEL_TIMEOUT_MS = 45000;
+
 /**
  * Generate a listing from photos. Tries each model until one answers.
+ * Every attempt is bounded by `timeoutMs`, so the UI can never wait forever.
  * @param {{apiKey:string, images:{mime:string,data:string}[], hint?:string,
- *   models?:string[], fetchImpl?:typeof fetch}} opts
+ *   models?:string[], fetchImpl?:typeof fetch, timeoutMs?:number,
+ *   onAttempt?:(info:{model:string, status:number|string, ms:number, detail?:string})=>void,
+ *   onModel?:(model:string)=>void}} opts
  * @returns {Promise<ReturnType<typeof parseListing> & {model:string}>}
  */
-export async function generateListing({ apiKey, images, hint = '', models = DEFAULT_MODELS, fetchImpl = globalThis.fetch }) {
+export async function generateListing({
+  apiKey, images, hint = '', models = DEFAULT_MODELS, fetchImpl = globalThis.fetch,
+  timeoutMs = MODEL_TIMEOUT_MS, onAttempt = () => {}, onModel = () => {},
+}) {
   if (!apiKey || !apiKey.trim()) throw new Error('Ajoutez votre clé IA dans Réglages.');
   const body = JSON.stringify(buildRequest(images, hint));
   let lastError = new Error('Aucun modèle IA disponible.');
   for (const model of models) {
+    onModel(model);
+    const t0 = Date.now();
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => { if (ctrl) ctrl.abort(); reject(new Error('timeout')); }, timeoutMs);
+    });
     let res;
     try {
-      res = await fetchImpl(API_BASE + encodeURIComponent(model) + ':generateContent', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey.trim() },
-        body,
-      });
-    } catch {
-      throw new Error('Pas de connexion internet.');
+      res = await Promise.race([
+        fetchImpl(API_BASE + encodeURIComponent(model) + ':generateContent', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey.trim() },
+          body,
+          signal: ctrl ? ctrl.signal : undefined,
+        }),
+        timeout,
+      ]);
+      if (res.ok) {
+        const json = await Promise.race([res.json(), timeout]);
+        clearTimeout(timer);
+        onAttempt({ model, status: res.status, ms: Date.now() - t0 });
+        return { ...parseListing(json), model };
+      }
+    } catch (e) {
+      clearTimeout(timer);
+      const timedOut = (e && e.message === 'timeout') || (e && e.name === 'AbortError');
+      const network = !timedOut && e instanceof TypeError;
+      const kind = timedOut ? 'timeout' : network ? 'network' : 'bad answer';
+      onAttempt({ model, status: kind, ms: Date.now() - t0, detail: e && e.message });
+      if (network) throw new Error('Pas de connexion internet (ou réseau bloqué).');
+      if (!timedOut) throw e; // unreadable answer: parseListing's French message
+      lastError = new Error(`L’IA ne répond pas (plus de ${Math.round(timeoutMs / 1000)} s). Réessayez.`);
+      continue;
     }
-    if (res.ok) {
-      return { ...parseListing(await res.json()), model };
-    }
-    const info = explainHttpError(res.status, await res.text().catch(() => ''));
+    clearTimeout(timer);
+    const text = await res.text().catch(() => '');
+    onAttempt({ model, status: res.status, ms: Date.now() - t0, detail: text.slice(0, 300) });
+    const info = explainHttpError(res.status, text);
     lastError = new Error(info.message);
     if (!info.retryOther) break;
   }
   throw lastError;
+}
+
+/** Reject with `message` if `promise` has not settled after `ms`. */
+export function withTimeout(promise, ms, message) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(message)), ms); }),
+  ]).finally(() => clearTimeout(timer));
 }

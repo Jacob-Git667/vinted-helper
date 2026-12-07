@@ -127,7 +127,14 @@
           <input id="in-import" type="file" accept="application/json,.json" hidden>
         </label>
       </div>
-      <p class="hint center">Vinted Helper · ne touche jamais à votre compte Vinted</p>
+      <div class="card">
+        <h2>Diagnostic</h2>
+        <p class="hint">Si l’annonce ne se crée pas : ajoutez une photo dans « Annonce », puis lancez le test ici et envoyez une capture d’écran.</p>
+        <button id="btn-diag" class="btn full">🩺 Lancer le test</button>
+        <pre id="diag-out" class="diag" hidden></pre>
+        <button id="btn-diag-copy" class="btn full" hidden>⧉ Copier le résultat</button>
+      </div>
+      <p class="hint center">Vinted Helper <span id="app-version"></span> · ne touche jamais à votre compte Vinted</p>
     </section>
   </main>
 
