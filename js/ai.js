@@ -147,15 +147,36 @@ export function parseListing(apiJson) {
   };
 }
 
-/** Turn an HTTP failure into a French message + whether another model may succeed. */
+/**
+ * Turn an HTTP failure into a French message, whether another model may succeed, and a rank.
+ * When every model fails, the error with the highest rank is shown: it is the one that
+ * explains the failure best (a retired model's 404 must not hide a quota problem).
+ */
 export function explainHttpError(status, bodyText = '') {
-  if (status === 400 && /API key|API_KEY/i.test(bodyText)) return { message: 'Clé IA invalide. Vérifiez-la dans Réglages.', retryOther: false };
-  if (status === 401 || status === 403) return { message: 'Clé IA refusée. Vérifiez-la dans Réglages.', retryOther: false };
-  if (status === 404) return { message: 'Modèle IA indisponible.', retryOther: true };
-  if (status === 429) return { message: 'Quota gratuit du jour atteint. Réessayez demain.', retryOther: true };
-  if (status === 413) return { message: 'Photos trop lourdes. Mettez-en moins.', retryOther: false };
-  if (status >= 500) return { message: 'Service IA surchargé. Réessayez dans une minute.', retryOther: true };
-  return { message: `Erreur IA (${status}).`, retryOther: false };
+  if (status === 400 && /API key|API_KEY/i.test(bodyText)) return { message: 'Clé IA invalide. Vérifiez-la dans Réglages.', retryOther: false, rank: 9 };
+  if (status === 401 || status === 403) return { message: 'Clé IA refusée. Vérifiez-la dans Réglages.', retryOther: false, rank: 9 };
+  if (status === 429) return { message: 'Quota gratuit de l’IA atteint. Réessayez dans 1 minute ; si ça persiste, demain.', retryOther: true, rank: 4 };
+  if (status >= 500) return { message: 'Service IA surchargé. Réessayez dans une minute.', retryOther: true, rank: 2 };
+  if (status === 404) return { message: 'Modèle IA indisponible.', retryOther: true, rank: 1 };
+  if (status === 413) return { message: 'Photos trop lourdes. Mettez-en moins.', retryOther: false, rank: 9 };
+  return { message: `Erreur IA (${status}).`, retryOther: false, rank: 9 };
+}
+
+/** Rank of a timeout among model failures (between quota and overload). */
+const TIMEOUT_RANK = 3;
+
+/**
+ * Models this key may call for generateContent (for the self-test).
+ * @returns {Promise<string[]>} short names, e.g. 'gemini-flash-lite-latest'
+ */
+export async function listModels(apiKey, fetchImpl = globalThis.fetch) {
+  const res = await fetchImpl(API_BASE.replace(/\/$/, '') + '?pageSize=200', { headers: { 'x-goog-api-key': apiKey.trim() } });
+  if (!res.ok) throw new Error(explainHttpError(res.status, await res.text().catch(() => '')).message);
+  const json = await res.json();
+  return (json.models || [])
+    .filter((m) => (m.supportedGenerationMethods || []).includes('generateContent'))
+    .map((m) => String(m.name || '').replace(/^models\//, ''))
+    .filter(Boolean);
 }
 
 /**
@@ -192,7 +213,8 @@ export async function generateListing({
 }) {
   if (!apiKey || !apiKey.trim()) throw new Error('Ajoutez votre clé IA dans Réglages.');
   const body = JSON.stringify(buildRequest(images, hint));
-  let lastError = new Error('Aucun modèle IA disponible.');
+  let best = { rank: 0, error: new Error('Aucun modèle IA disponible.') };
+  const keep = (rank, message) => { if (rank >= best.rank) best = { rank, error: new Error(message) }; };
   for (const model of models) {
     onModel(model);
     const t0 = Date.now();
@@ -226,17 +248,17 @@ export async function generateListing({
       onAttempt({ model, status: kind, ms: Date.now() - t0, detail: e && e.message });
       if (network) throw new Error('Pas de connexion internet (ou réseau bloqué).');
       if (!timedOut) throw e; // unreadable answer: parseListing's French message
-      lastError = new Error(`L’IA ne répond pas (plus de ${Math.round(timeoutMs / 1000)} s). Réessayez.`);
+      keep(TIMEOUT_RANK, `L’IA ne répond pas (plus de ${Math.round(timeoutMs / 1000)} s). Réessayez.`);
       continue;
     }
     clearTimeout(timer);
     const text = await res.text().catch(() => '');
     onAttempt({ model, status: res.status, ms: Date.now() - t0, detail: text.slice(0, 300) });
     const info = explainHttpError(res.status, text);
-    lastError = new Error(info.message);
+    keep(info.rank, info.message);
     if (!info.retryOther) break;
   }
-  throw lastError;
+  throw best.error;
 }
 
 /** Reject with `message` if `promise` has not settled after `ms`. */

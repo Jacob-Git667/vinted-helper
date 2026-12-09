@@ -112,6 +112,33 @@ test('generateListing surfaces unreadable answers without trying other models', 
   assert.equal(n, 1);
 });
 
+test('when all models fail, the most useful error wins over a retired model 404', async () => {
+  // lite: quota, flash: hangs, 2.5: retired -> user must see the quota message
+  const byModel = (url, opts) => {
+    if (url.includes('flash-lite')) return Promise.resolve(res(429, 'RESOURCE_EXHAUSTED'));
+    if (url.includes('flash-latest')) return new Promise((_, rej) => opts.signal.addEventListener('abort', () => rej(Object.assign(new Error('a'), { name: 'AbortError' }))));
+    return Promise.resolve(res(404, 'not found'));
+  };
+  await assert.rejects(AI.generateListing({ apiKey: 'k', images: img, fetchImpl: byModel, timeoutMs: 20 }), /Quota/);
+
+  const timeoutThen404 = (url, opts) => url.includes('2.5')
+    ? Promise.resolve(res(404, 'x'))
+    : new Promise((_, rej) => opts.signal.addEventListener('abort', () => rej(Object.assign(new Error('a'), { name: 'AbortError' }))));
+  await assert.rejects(AI.generateListing({ apiKey: 'k', images: img, fetchImpl: timeoutThen404, timeoutMs: 20 }), /ne répond pas/);
+
+  const all404 = async () => res(404, 'x');
+  await assert.rejects(AI.generateListing({ apiKey: 'k', images: img, fetchImpl: all404 }), /indisponible/);
+});
+
+test('listModels keeps generateContent models with short names', async () => {
+  const body = { models: [
+    { name: 'models/gemini-flash-lite-latest', supportedGenerationMethods: ['generateContent', 'countTokens'] },
+    { name: 'models/text-embedding-004', supportedGenerationMethods: ['embedContent'] },
+  ] };
+  assert.deepEqual(await AI.listModels('k', async () => res(200, body)), ['gemini-flash-lite-latest']);
+  await assert.rejects(AI.listModels('k', async () => res(403, 'no')), /refusée/);
+});
+
 test('withTimeout rejects slow promises and passes fast ones', async () => {
   assert.equal(await AI.withTimeout(Promise.resolve(1), 50, 'slow'), 1);
   await assert.rejects(AI.withTimeout(new Promise(() => {}), 10, 'trop lent'), /trop lent/);

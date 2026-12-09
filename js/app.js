@@ -8,7 +8,7 @@ import * as AI from './ai.js';
 import * as Photos from './photos.js';
 import * as Replies from './replies.js';
 
-export const APP_VERSION = 'v4';
+export const APP_VERSION = 'v5';
 const SETTINGS_KEY = 'vh_settings_v1';
 const PHOTO_TIMEOUT_MS = 30000;
 const MAX_PHOTOS = 8;
@@ -605,6 +605,15 @@ $('btn-diag').addEventListener('click', async () => {
     return `${Math.round(img.data.length * 0.75 / 1024)} Ko envoyés`;
   });
   const keyOk = await step('Clé Gemini', () => AI.withTimeout(AI.testKey(settings.apiKey), 20000, 'pas de réponse en 20 s').then(() => 'valide'));
+  if (keyOk) {
+    await step('Modèles disponibles', async () => {
+      const names = await AI.withTimeout(AI.listModels(settings.apiKey), 20000, 'pas de réponse en 20 s');
+      const used = AI.DEFAULT_MODELS.map((m) => `${names.includes(m) ? '✓' : '✗'} ${m}`).join(', ');
+      const flash = names.filter((n) => /flash/.test(n) && !/tts|image|live|audio/.test(n));
+      return `${used}
+  Flash dispo : ${flash.join(', ') || 'aucun'}`;
+    });
+  }
   if (keyOk && sample) {
     await step('Annonce IA', async () => {
       const img = await Photos.aiImage(sample);
