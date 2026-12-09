@@ -31,6 +31,16 @@ All data stays on the phone (browser localStorage). There is no server and no ac
 
 The app tries `gemini-flash-lite-latest`, then `gemini-flash-latest`, then `gemini-2.5-flash`. Lite is first because in a field test on her iPhone, full Flash never answered within 55 s on the free tier, while Lite answered in 1.5 s. It moves to the next model after 25 s without an answer, or on quota (429), not-found (404) or server errors, and stops on a bad key. Free-tier quotas are per model and change often. Check your live limits in AI Studio. One listing uses one request. The first 4 photos are sent, downscaled to 1024 px.
 
+## Remote reports (no copy-paste needed)
+
+The app sends a short report to ntfy.sh (free, no account) after every self-test, every listing attempt (success or failure), every unreadable photo and every crash-restart. To read the last 12 hours:
+
+```powershell
+curl.exe -s "https://ntfy.sh/vh-diag-65af9a9bb46e6b07/json?poll=1&since=12h"
+```
+
+Reports contain the app version, browser, step timings, Google's error text and the generated title. They never contain photos, stock data or the API key, which is masked by `js/report.js` and tested. The topic name is in this public repo, so treat reports as readable by anyone. Turn reports off in Réglages → Diagnostic.
+
 ## White background
 
 This option uses `@imgly/background-removal` (open source), loaded from jsDelivr and running on the phone. The first use downloads a model of about 40 MB, which took about 45 s on desktop broadband. After that it is cached. It applies only to the main photo. If it fails, the original photo is kept.

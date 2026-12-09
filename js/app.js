@@ -7,8 +7,9 @@ import * as Store from './store.js';
 import * as AI from './ai.js';
 import * as Photos from './photos.js';
 import * as Replies from './replies.js';
+import * as Report from './report.js';
 
-export const APP_VERSION = 'v5';
+export const APP_VERSION = 'v6';
 const SETTINGS_KEY = 'vh_settings_v1';
 const PHOTO_TIMEOUT_MS = 30000;
 const MAX_PHOTOS = 8;
@@ -30,7 +31,19 @@ let stockFilter = 'online';
 /* ---------------- helpers ---------------- */
 
 function loadSettings() {
-  try { return { apiKey: '', ...JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}') }; } catch { return { apiKey: '' }; }
+  const defaults = { apiKey: '', reports: true };
+  try { return { ...defaults, ...JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}') }; } catch { return defaults; }
+}
+
+/** One-line device summary for reports. */
+function deviceLine() {
+  const standalone = window.matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+  return `${APP_VERSION} · ${standalone ? 'écran d’accueil' : 'navigateur'} · ${navigator.onLine ? 'en ligne' : 'HORS LIGNE'} · ${navigator.userAgent.replace(/^Mozilla\/5\.0 /, '').slice(0, 120)}`;
+}
+
+/** Fire-and-forget remote report (see report.js). */
+function report(kind, lines) {
+  Report.sendReport(kind, [deviceLine(), ...lines], { enabled: settings.reports !== false });
 }
 function saveSettings() { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); }
 
@@ -136,6 +149,7 @@ async function addFiles(fileList) {
         renderStrip();
       } catch (e) {
         showError('Une photo n’a pas pu être lue (' + (e && e.message ? e.message : 'format inconnu') + ').');
+        report('PHOTO-ÉCHEC', [`fichier ${f.type || '?'} ${Math.round(f.size / 1024)} Ko : ${e && e.message}`]);
       }
     }
   } finally {
@@ -236,6 +250,11 @@ function showError(msg) {
   if (msg) box.scrollIntoView({ block: 'center', behavior: 'smooth' });
 }
 
+/** Format one model attempt for logs. */
+function attemptLine(a) {
+  return `${a.model} : ${a.status} en ${(a.ms / 1000).toFixed(1)} s${a.detail ? ' · ' + a.detail.replace(/\s+/g, ' ').slice(0, 200) : ''}`;
+}
+
 function markBusy(what) {
   try { localStorage.setItem(BUSY_KEY, JSON.stringify({ what, at: Date.now() })); } catch { /* ignore */ }
 }
@@ -289,6 +308,7 @@ $('btn-generate').addEventListener('click', async () => {
   }
   showError('');
   markBusy('création de l’annonce');
+  const attempts = [];
   try {
     const finals = await finalPhotos(setProgress);
     setProgress('Préparation des photos…');
@@ -297,10 +317,14 @@ $('btn-generate').addEventListener('click', async () => {
     lastListing = await AI.generateListing({
       apiKey: settings.apiKey, images, hint: $('in-hint').value.trim(),
       onModel: (m) => setProgress(`L’IA rédige l’annonce (${m.replace('gemini-', '')})…`),
+      onAttempt: (a) => attempts.push(attemptLine(a)),
     });
     fillForm(lastListing);
+    report('ANNONCE-OK', [`${images.length} photo(s) · « ${lastListing.title} » · ${lastListing.priceQuick}-${lastListing.priceMax} €`, ...attempts]);
   } catch (e) {
-    showError(e && e.message ? e.message : 'Erreur inattendue : ' + String(e));
+    const msg = e && e.message ? e.message : 'Erreur inattendue : ' + String(e);
+    showError(msg);
+    report('ANNONCE-ÉCHEC', [`${photos.length} photo(s) · erreur affichée : ${msg}`, ...attempts]);
   } finally {
     clearBusy();
     setProgress('');
@@ -587,7 +611,7 @@ $('btn-diag').addEventListener('click', async () => {
   const standalone = window.matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
   log(`Version ${APP_VERSION} · ${standalone ? 'app écran d’accueil' : 'navigateur'} · ${navigator.onLine ? 'en ligne' : 'HORS LIGNE'}`);
   log(navigator.userAgent.replace(/^Mozilla\/5\.0 /, '').slice(0, 140));
-  log(`Clé : ${settings.apiKey ? settings.apiKey.slice(0, 4) + '…' + settings.apiKey.slice(-3) + ' (' + settings.apiKey.length + ' car.)' : 'AUCUNE'}`);
+  log(`Clé : ${settings.apiKey ? 'présente (' + settings.apiKey.length + ' car.)' : 'AUCUNE'}`);
 
   let sample = photos.length ? photos[0].out : null;
   await step(sample ? 'Photo 1 (la vôtre)' : 'Photo test', async () => {
@@ -620,16 +644,19 @@ $('btn-diag').addEventListener('click', async () => {
       const r = await AI.generateListing({
         apiKey: settings.apiKey, images: [img],
         onModel: (m) => log(`  → essai ${m}`),
-        onAttempt: (a) => log(`  ← ${a.model} : ${a.status} en ${(a.ms / 1000).toFixed(1)} s${a.detail ? ' · ' + a.detail.replace(/\s+/g, ' ').slice(0, 160) : ''}`),
+        onAttempt: (a) => log(`  ← ${attemptLine(a)}`),
       });
       return `« ${r.title} » via ${r.model}`;
     });
   }
-  log('Fin. Faites une capture d’écran de ce cadre.');
+  const sent = await Report.sendReport('DIAG', lines, { enabled: settings.reports !== false });
+  log(sent ? 'Fin. Rapport envoyé automatiquement ✓' : 'Fin. Rapport non envoyé : faites une capture d’écran de ce cadre.');
   btn.disabled = false;
   $('btn-diag-copy').hidden = false;
 });
 $('btn-diag-copy').addEventListener('click', () => copy($('diag-out').textContent, 'Diagnostic copié'));
+$('set-reports').checked = settings.reports !== false;
+$('set-reports').addEventListener('change', () => { settings.reports = $('set-reports').checked; saveSettings(); });
 
 /* ---------------- boot ---------------- */
 
@@ -643,6 +670,7 @@ $('app-version').textContent = APP_VERSION;
   clearBusy();
   if (busy && Date.now() - busy.at < 10 * 60 * 1000) {
     showError(`L’app a redémarré pendant « ${busy.what} » : le téléphone a manqué de mémoire. Fermez les autres onglets/apps et réessayez avec 2 à 4 photos.`);
+    report('CRASH', [`redémarrage pendant « ${busy.what} », ${Math.round((Date.now() - busy.at) / 1000)} s avant`]);
   }
 })();
 if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
