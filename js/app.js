@@ -8,7 +8,7 @@ import * as AI from './ai.js';
 import * as Photos from './photos.js';
 import * as Replies from './replies.js';
 
-export const APP_VERSION = 'v3';
+export const APP_VERSION = 'v4';
 const SETTINGS_KEY = 'vh_settings_v1';
 const PHOTO_TIMEOUT_MS = 30000;
 const MAX_PHOTOS = 8;

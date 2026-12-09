@@ -10,7 +10,11 @@
  */
 
 export const API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models/';
-export const DEFAULT_MODELS = ['gemini-flash-latest', 'gemini-flash-lite-latest', 'gemini-2.5-flash'];
+/**
+ * Order matters. Field test on an iPhone (2026-12-09): flash-latest never answered within 55 s
+ * on the free tier, flash-lite answered in 1.5 s with a good listing. Lite first, full Flash as backup.
+ */
+export const DEFAULT_MODELS = ['gemini-flash-lite-latest', 'gemini-flash-latest', 'gemini-2.5-flash'];
 
 /** Vinted's condition labels (France). */
 export const CONDITIONS = [
@@ -171,7 +175,7 @@ export async function testKey(apiKey, fetchImpl = globalThis.fetch) {
 }
 
 /** Max wait for one model before giving up on it (free-tier calls with photos take 5-40 s). */
-export const MODEL_TIMEOUT_MS = 45000;
+export const MODEL_TIMEOUT_MS = 25000;
 
 /**
  * Generate a listing from photos. Tries each model until one answers.
