@@ -4,7 +4,7 @@
  * cache fallback when offline. AI calls and the background-removal CDN are never cached here.
  * Bump VERSION on each release.
  */
-const VERSION = 'vh-v6';
+const VERSION = 'vh-v7';
 const SHELL = [
   './', 'index.html', 'styles.css', 'manifest.webmanifest',
   'js/app.js', 'js/store.js', 'js/ai.js', 'js/photos.js', 'js/replies.js', 'js/report.js',

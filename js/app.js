@@ -9,7 +9,7 @@ import * as Photos from './photos.js';
 import * as Replies from './replies.js';
 import * as Report from './report.js';
 
-export const APP_VERSION = 'v6';
+export const APP_VERSION = 'v7';
 const SETTINGS_KEY = 'vh_settings_v1';
 const PHOTO_TIMEOUT_MS = 30000;
 const MAX_PHOTOS = 8;

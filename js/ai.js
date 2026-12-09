@@ -11,10 +11,15 @@
 
 export const API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models/';
 /**
- * Order matters. Field test on an iPhone (2026-12-09): flash-latest never answered within 55 s
- * on the free tier, flash-lite answered in 1.5 s with a good listing. Lite first, full Flash as backup.
+ * Order matters. Field reports from her iPhone (2026-12-09):
+ * - flash-latest once gave no answer within 55 s; flash-lite answered in 1.5 s -> Lite first.
+ * - Both returned 503 "high demand" at peak on the free tier -> retry with pauses (OVERLOAD_RETRY_DELAYS).
+ * - gemini-2.5-flash: 404 "no longer available to new users", Google points to gemini-3.5-flash-lite.
  */
-export const DEFAULT_MODELS = ['gemini-flash-lite-latest', 'gemini-flash-latest', 'gemini-2.5-flash'];
+export const DEFAULT_MODELS = ['gemini-flash-lite-latest', 'gemini-3.5-flash-lite', 'gemini-flash-latest'];
+
+/** Pauses before retrying the same model after a 5xx "overloaded" answer. */
+export const OVERLOAD_RETRY_DELAYS = [2000, 5000];
 
 /** Vinted's condition labels (France). */
 export const CONDITIONS = [
@@ -210,53 +215,59 @@ export const MODEL_TIMEOUT_MS = 25000;
 export async function generateListing({
   apiKey, images, hint = '', models = DEFAULT_MODELS, fetchImpl = globalThis.fetch,
   timeoutMs = MODEL_TIMEOUT_MS, onAttempt = () => {}, onModel = () => {},
+  retryDelays = OVERLOAD_RETRY_DELAYS, sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
 }) {
   if (!apiKey || !apiKey.trim()) throw new Error('Ajoutez votre clé IA dans Réglages.');
   const body = JSON.stringify(buildRequest(images, hint));
   let best = { rank: 0, error: new Error('Aucun modèle IA disponible.') };
   const keep = (rank, message) => { if (rank >= best.rank) best = { rank, error: new Error(message) }; };
   for (const model of models) {
-    onModel(model);
-    const t0 = Date.now();
-    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
-    let timer;
-    const timeout = new Promise((_, reject) => {
-      timer = setTimeout(() => { if (ctrl) ctrl.abort(); reject(new Error('timeout')); }, timeoutMs);
-    });
-    let res;
-    try {
-      res = await Promise.race([
-        fetchImpl(API_BASE + encodeURIComponent(model) + ':generateContent', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey.trim() },
-          body,
-          signal: ctrl ? ctrl.signal : undefined,
-        }),
-        timeout,
-      ]);
-      if (res.ok) {
-        const json = await Promise.race([res.json(), timeout]);
+    for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+      onModel(attempt > 0 ? `${model} (nouvel essai ${attempt})` : model);
+      if (attempt > 0) await sleep(retryDelays[attempt - 1]);
+      const t0 = Date.now();
+      const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+      let timer;
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => { if (ctrl) ctrl.abort(); reject(new Error('timeout')); }, timeoutMs);
+      });
+      let res;
+      try {
+        res = await Promise.race([
+          fetchImpl(API_BASE + encodeURIComponent(model) + ':generateContent', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey.trim() },
+            body,
+            signal: ctrl ? ctrl.signal : undefined,
+          }),
+          timeout,
+        ]);
+        if (res.ok) {
+          const json = await Promise.race([res.json(), timeout]);
+          clearTimeout(timer);
+          onAttempt({ model, status: res.status, ms: Date.now() - t0 });
+          return { ...parseListing(json), model };
+        }
+      } catch (e) {
         clearTimeout(timer);
-        onAttempt({ model, status: res.status, ms: Date.now() - t0 });
-        return { ...parseListing(json), model };
+        const timedOut = (e && e.message === 'timeout') || (e && e.name === 'AbortError');
+        const network = !timedOut && e instanceof TypeError;
+        const kind = timedOut ? 'timeout' : network ? 'network' : 'bad answer';
+        onAttempt({ model, status: kind, ms: Date.now() - t0, detail: e && e.message });
+        if (network) throw new Error('Pas de connexion internet (ou réseau bloqué).');
+        if (!timedOut) throw e; // unreadable answer: parseListing's French message
+        keep(TIMEOUT_RANK, `L’IA ne répond pas (plus de ${Math.round(timeoutMs / 1000)} s). Réessayez.`);
+        break; // a model that hangs is not retried; move to the next one
       }
-    } catch (e) {
       clearTimeout(timer);
-      const timedOut = (e && e.message === 'timeout') || (e && e.name === 'AbortError');
-      const network = !timedOut && e instanceof TypeError;
-      const kind = timedOut ? 'timeout' : network ? 'network' : 'bad answer';
-      onAttempt({ model, status: kind, ms: Date.now() - t0, detail: e && e.message });
-      if (network) throw new Error('Pas de connexion internet (ou réseau bloqué).');
-      if (!timedOut) throw e; // unreadable answer: parseListing's French message
-      keep(TIMEOUT_RANK, `L’IA ne répond pas (plus de ${Math.round(timeoutMs / 1000)} s). Réessayez.`);
-      continue;
+      const text = await res.text().catch(() => '');
+      onAttempt({ model, status: res.status, ms: Date.now() - t0, detail: text.slice(0, 300) });
+      const info = explainHttpError(res.status, text);
+      keep(info.rank, info.message);
+      if (!info.retryOther) throw best.error; // bad key etc.: no model can succeed
+      if (res.status < 500) break; // quota / retired model: try the next model now
+      // 5xx overload: loop retries the same model after a pause
     }
-    clearTimeout(timer);
-    const text = await res.text().catch(() => '');
-    onAttempt({ model, status: res.status, ms: Date.now() - t0, detail: text.slice(0, 300) });
-    const info = explainHttpError(res.status, text);
-    keep(info.rank, info.message);
-    if (!info.retryOther) break;
   }
   throw best.error;
 }

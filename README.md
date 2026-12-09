@@ -29,7 +29,7 @@ All data stays on the phone (browser localStorage). There is no server and no ac
 
 ## AI models and limits
 
-The app tries `gemini-flash-lite-latest`, then `gemini-flash-latest`, then `gemini-2.5-flash`. Lite is first because in a field test on her iPhone, full Flash never answered within 55 s on the free tier, while Lite answered in 1.5 s. It moves to the next model after 25 s without an answer, or on quota (429), not-found (404) or server errors, and stops on a bad key. Free-tier quotas are per model and change often. Check your live limits in AI Studio. One listing uses one request. The first 4 photos are sent, downscaled to 1024 px.
+The app tries `gemini-flash-lite-latest`, then `gemini-3.5-flash-lite`, then `gemini-flash-latest`. These choices come from field reports from her iPhone. Lite is fast (1.5 s). At peak, the free tier returns 503 "high demand", so an overloaded model is retried after 2 s and then 5 s before moving to the next one. `gemini-2.5-flash` was retired by Google (404). A model is skipped after 25 s without an answer, or on quota (429) or not-found (404). A bad key stops at once. When everything fails, the most useful error is shown.
 
 ## Remote reports (no copy-paste needed)
 

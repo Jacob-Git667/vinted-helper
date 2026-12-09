@@ -139,6 +139,36 @@ test('listModels keeps generateContent models with short names', async () => {
   await assert.rejects(AI.listModels('k', async () => res(403, 'no')), /refusée/);
 });
 
+test('503 overload is retried on the same model after a pause, then succeeds', async () => {
+  const urls = [];
+  const slept = [];
+  const overloadedTwice = async (url) => { urls.push(url); return urls.length <= 2 ? res(503, 'high demand') : res(200, apiReply(good)); };
+  const out = await AI.generateListing({ apiKey: 'k', images: img, fetchImpl: overloadedTwice, sleep: async (ms) => slept.push(ms) });
+  assert.equal(out.model, AI.DEFAULT_MODELS[0]);
+  assert.equal(urls.length, 3);
+  assert.ok(urls.every((u) => u.includes(AI.DEFAULT_MODELS[0])));
+  assert.deepEqual(slept, AI.OVERLOAD_RETRY_DELAYS);
+});
+
+test('persistent overload moves to next model; quota does not wait', async () => {
+  const seen = [];
+  const slept = [];
+  const f = async (url) => {
+    seen.push(url.match(/models\/([^:]+)/)[1]);
+    if (url.includes(AI.DEFAULT_MODELS[0])) return res(503, 'high demand');
+    if (url.includes(AI.DEFAULT_MODELS[1])) return res(429, 'quota');
+    return res(200, apiReply(good));
+  };
+  const out = await AI.generateListing({ apiKey: 'k', images: img, fetchImpl: f, sleep: async (ms) => slept.push(ms) });
+  assert.equal(out.model, AI.DEFAULT_MODELS[2]);
+  assert.deepEqual(seen, [AI.DEFAULT_MODELS[0], AI.DEFAULT_MODELS[0], AI.DEFAULT_MODELS[0], AI.DEFAULT_MODELS[1], AI.DEFAULT_MODELS[2]]);
+  assert.equal(slept.length, 2, 'only the overloaded model waits');
+});
+
+test('retired gemini-2.5-flash is no longer in the model list', () => {
+  assert.ok(!AI.DEFAULT_MODELS.includes('gemini-2.5-flash'));
+});
+
 test('withTimeout rejects slow promises and passes fast ones', async () => {
   assert.equal(await AI.withTimeout(Promise.resolve(1), 50, 'slow'), 1);
   await assert.rejects(AI.withTimeout(new Promise(() => {}), 10, 'trop lent'), /trop lent/);
