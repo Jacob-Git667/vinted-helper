@@ -1,11 +1,12 @@
 /**
  * Photo processing, fully on the phone (canvas). No upload except the small copy sent to the AI.
  *
- * processFile(): auto-levels (stretch the 0.5%..99.5% luminance range to 0..255, clamped so
- * already-good photos barely change), mild brightness lift for dark shots,
+ * processFile(): white balance (neutralise the colour cast of lamps/shade, measured on the
+ * brightest near-neutral areas), auto-levels (stretch the 0.5%..99.5% luminance range to
+ * 0..255, clamped so already-good photos barely change), mild brightness lift for dark shots,
  * crop landscape shots to Vinted's 3:4 portrait, resize to 1600px max.
  *
- * Pure helpers (computeLevels, buildLut, cropBox, fitSize) are unit-tested in Node;
+ * Pure helpers (whiteBalanceGains, isNeutral, computeLevels, buildLut, cropBox, fitSize) are unit-tested in Node;
  * the canvas functions run only in the browser and follow the memory rule below.
  */
 
@@ -13,6 +14,58 @@ export const OUTPUT_LONG_SIDE = 1600;
 export const AI_LONG_SIDE = 1024;
 export const THUMB_LONG_SIDE = 240;
 export const PORTRAIT_RATIO = 3 / 4; // width / height
+/** Highest allowed black point for auto-levels (0..255). */
+export const MAX_BLACK_POINT = 40;
+
+/* ---------- white balance ---------- */
+
+/** Correction tuning. Conservative on purpose: a beige jumper must not turn grey. */
+export const WB = {
+  maxChroma: 0.35,   // (max-min)/max below this counts as "near-neutral"
+  minLuma: 60,       // ignore dark pixels (noisy colour)
+  maxLuma: 250,      // ignore clipped highlights (already white)
+  brightShare: 0.3,  // use the brightest 30% of neutral pixels (walls, whites, labels)
+  minNeutralShare: 0.04, // fewer neutral pixels than this -> too colourful to judge, skip
+  strength: 0.8,     // apply 80% of the measured correction
+  maxGain: 1.25,
+  minGain: 0.8,
+  minCast: 0.03,     // casts under 3% are left alone
+};
+
+/** Luminance 0..255 (integer weights, same as the histogram). */
+export function luma(r, g, b) {
+  return (r * 77 + g * 150 + b * 29) >> 8;
+}
+
+/** True if a pixel is a usable reference for white balance. */
+export function isNeutral(r, g, b) {
+  const max = Math.max(r, g, b);
+  const y = luma(r, g, b);
+  return y >= WB.minLuma && y <= WB.maxLuma && max > 0 && (max - Math.min(r, g, b)) / max < WB.maxChroma;
+}
+
+/**
+ * Per-channel gains that neutralise a colour cast.
+ * @param {{r:number,g:number,b:number,n:number}} ref summed RGB of the reference (bright neutral) pixels
+ * @param {number} neutralCount number of near-neutral pixels found
+ * @param {number} sampleCount number of pixels sampled
+ * @returns {{r:number,g:number,b:number}} gains (1,1,1 = no change)
+ */
+export function whiteBalanceGains(ref, neutralCount, sampleCount) {
+  const none = { r: 1, g: 1, b: 1 };
+  if (!ref.n || !sampleCount || neutralCount / sampleCount < WB.minNeutralShare) return none;
+  const r = ref.r / ref.n, g = ref.g / ref.n, b = ref.b / ref.n;
+  const target = (r + g + b) / 3;
+  const gain = (c) => {
+    const full = Math.min(WB.maxGain, Math.max(WB.minGain, target / Math.max(1, c)));
+    return 1 + (full - 1) * WB.strength;
+  };
+  const out = { r: gain(r), g: gain(g), b: gain(b) };
+  const cast = Math.max(Math.abs(out.r - 1), Math.abs(out.g - 1), Math.abs(out.b - 1));
+  return cast < WB.minCast * WB.strength ? none : out;
+}
+
+/* ---------- levels ---------- */
 
 /**
  * Pick black and white points from a 256-bin luminance histogram.
@@ -33,6 +86,9 @@ export function computeLevels(hist, clip = 0.005) {
     lo = Math.max(0, Math.round(mid - half));
     hi = Math.min(255, Math.round(mid + half));
   }
+  // Never move the black point past dark grey: a light photo with no real shadows (white top
+  // on a light wall) would otherwise have its darkest area (floor, hanger) crushed to black.
+  lo = Math.min(lo, MAX_BLACK_POINT);
   let mean = 0;
   for (let i = 0; i < 256; i++) mean += i * hist[i];
   mean /= total;
@@ -104,20 +160,50 @@ function closeSource(src) {
   if (src && typeof src.close === 'function') src.close();
 }
 
-/** Apply auto-levels to a canvas in place. */
-function autoLevels(c) {
+/**
+ * White balance + auto-levels on a canvas, in place. Samples every 4th pixel for analysis.
+ * @returns {{gains:{r:number,g:number,b:number}, levels:{lo:number,hi:number,gamma:number}}}
+ */
+export function autoFixCanvas(c) {
   const ctx = c.getContext('2d', { willReadFrequently: true });
   const data = ctx.getImageData(0, 0, c.width, c.height);
   const px = data.data;
-  const hist = new Array(256).fill(0);
-  for (let i = 0; i < px.length; i += 16) { // sample every 4th pixel
-    hist[(px[i] * 77 + px[i + 1] * 150 + px[i + 2] * 29) >> 8]++;
+  const STEP = 16;
+
+  // 1) luminance histogram of near-neutral pixels -> threshold for "brightest 30%"
+  const nHist = new Array(256).fill(0);
+  let neutral = 0, samples = 0;
+  for (let i = 0; i < px.length; i += STEP) {
+    samples++;
+    if (isNeutral(px[i], px[i + 1], px[i + 2])) { nHist[luma(px[i], px[i + 1], px[i + 2])]++; neutral++; }
   }
-  const lut = buildLut(computeLevels(hist));
+  let cutoff = 255, acc = 0;
+  for (let y = 255; y >= 0; y--) { acc += nHist[y]; if (acc >= neutral * WB.brightShare) { cutoff = y; break; } }
+
+  // 2) average colour of those bright neutral pixels -> gains
+  const ref = { r: 0, g: 0, b: 0, n: 0 };
+  for (let i = 0; i < px.length; i += STEP) {
+    const r = px[i], g = px[i + 1], b = px[i + 2];
+    if (isNeutral(r, g, b) && luma(r, g, b) >= cutoff) { ref.r += r; ref.g += g; ref.b += b; ref.n++; }
+  }
+  const gains = whiteBalanceGains(ref, neutral, samples);
+
+  // 3) levels computed on the white-balanced image
+  const wr = new Uint8ClampedArray(256), wg = new Uint8ClampedArray(256), wb = new Uint8ClampedArray(256);
+  for (let v = 0; v < 256; v++) { wr[v] = v * gains.r; wg[v] = v * gains.g; wb[v] = v * gains.b; }
+  const hist = new Array(256).fill(0);
+  for (let i = 0; i < px.length; i += STEP) hist[luma(wr[px[i]], wg[px[i + 1]], wb[px[i + 2]])]++;
+  const levels = computeLevels(hist);
+  const lut = buildLut(levels);
+
+  // 4) one combined lookup per channel, applied to every pixel
+  const lr = new Uint8ClampedArray(256), lg = new Uint8ClampedArray(256), lb = new Uint8ClampedArray(256);
+  for (let v = 0; v < 256; v++) { lr[v] = lut[wr[v]]; lg[v] = lut[wg[v]]; lb[v] = lut[wb[v]]; }
   for (let i = 0; i < px.length; i += 4) {
-    px[i] = lut[px[i]]; px[i + 1] = lut[px[i + 1]]; px[i + 2] = lut[px[i + 2]];
+    px[i] = lr[px[i]]; px[i + 1] = lg[px[i + 1]]; px[i + 2] = lb[px[i + 2]];
   }
   ctx.putImageData(data, 0, 0);
+  return { gains, levels };
 }
 
 /** Copy a canvas at a smaller size (caller releases the result). */
@@ -168,7 +254,7 @@ export async function processFile(file, autoFix = true) {
   const c = await loadCanvas(file, true);
   try {
     const base = await toBlob(c, 0.92);
-    if (autoFix) autoLevels(c);
+    if (autoFix) autoFixCanvas(c);
     const out = autoFix ? await toBlob(c, 0.88) : base;
     return { base, out, thumb: thumbOf(c) };
   } finally {
@@ -184,7 +270,7 @@ export async function reprocess(base, autoFix) {
   }
   const c = await loadCanvas(base, false);
   try {
-    autoLevels(c);
+    autoFixCanvas(c);
     return { out: await toBlob(c, 0.88), thumb: thumbOf(c) };
   } finally {
     release(c);

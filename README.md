@@ -3,7 +3,7 @@
 A phone web app that prepares Vinted listings. It never touches the Vinted app or account: no bots, no scraping, so there is no ban risk.
 
 **What it does**
-- **New listing:** take photos. They are auto-brightened, landscape shots are cropped to portrait, and the first photo can optionally get a white background. Then the AI (Google Gemini, free tier) writes the French title, description, brand, size, condition, category, keywords and a price range. Copy-paste into Vinted.
+- **New listing:** take photos. They are colour-corrected (lamp/shade tint removed, measured on the brightest near-neutral areas, 80% strength, capped) and auto-brightened (black point capped so light photos are never crushed). Landscape shots are cropped to portrait, and the first photo can optionally get a white background. Then the AI (Google Gemini, free tier) writes the French title, description, brand, size, condition, category, keywords and a price range. Copy-paste into Vinted.
 - **Stock:** days online per item, a red flag after 21 days (relist or lower the price), sold and profit tracking, and monthly stats.
 - **Quick replies:** editable French answer templates, copied with one tap.
 - **Settings:** AI key, and backup/restore as a JSON file.

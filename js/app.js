@@ -3,13 +3,13 @@
  * photos.js / replies.js (unit-tested); this file only reads the DOM, calls them
  * and renders.
  */
-import * as Store from './store.js?v=v8';
-import * as AI from './ai.js?v=v8';
-import * as Photos from './photos.js?v=v8';
-import * as Replies from './replies.js?v=v8';
-import * as Report from './report.js?v=v8';
+import * as Store from './store.js?v=v9';
+import * as AI from './ai.js?v=v9';
+import * as Photos from './photos.js?v=v9';
+import * as Replies from './replies.js?v=v9';
+import * as Report from './report.js?v=v9';
 
-export const APP_VERSION = 'v8';
+export const APP_VERSION = 'v9';
 const SETTINGS_KEY = 'vh_settings_v1';
 const PHOTO_TIMEOUT_MS = 30000;
 const MAX_PHOTOS = 8;
