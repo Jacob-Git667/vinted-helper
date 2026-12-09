@@ -145,3 +145,5 @@ dialog::backdrop { background: rgba(0,0,0,.6); }
 .toast.error { background: var(--danger); color: #fff; }
 
 .diag { white-space: pre-wrap; word-break: break-word; font: 12px/1.5 ui-monospace, Menlo, Consolas, monospace; background: #0b0d11; border: 1px solid var(--border); border-radius: 10px; padding: 10px; margin: 10px 0 0; color: #cfd6e4; }
+.result-strip img { flex: 0 0 auto; width: 132px; height: 176px; object-fit: cover; border-radius: 10px; border: 1px solid var(--border); -webkit-touch-callout: default; }
+#save-hint { margin-top: 10px; }

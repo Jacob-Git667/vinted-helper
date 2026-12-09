@@ -246,21 +246,32 @@ export async function whiteBackground(blob) {
   }
 }
 
+/** Wrap final photo Blobs as named JPEG Files (do this BEFORE the tap, see shareFiles). */
+export function makeFiles(blobs, baseName = 'vinted') {
+  return blobs.map((b, i) => new File([b], `${baseName}-${i + 1}.jpg`, { type: 'image/jpeg' }));
+}
+
 /**
- * Hand photos to the phone: native share sheet (save to gallery / open Vinted) when
- * available, otherwise download each file.
- * @param {Blob[]} blobs
+ * Open the phone's share sheet ("Enregistrer N images" on iPhone).
+ * MUST be called synchronously inside the tap handler, with files already built:
+ * Safari refuses navigator.share() if any await happens between the tap and the call.
+ * @param {File[]} files
+ * @returns {Promise<{result:'shared'|'cancelled'|'failed'|'unsupported', error?:string}>}
  */
-export async function savePhotos(blobs, baseName = 'vinted') {
-  const files = blobs.map((b, i) => new File([b], `${baseName}-${i + 1}.jpg`, { type: 'image/jpeg' }));
-  if (navigator.canShare && navigator.canShare({ files })) {
-    try {
-      await navigator.share({ files });
-      return 'shared';
-    } catch (e) {
-      if (e && e.name === 'AbortError') return 'cancelled';
-    }
+export function shareFiles(files) {
+  if (!navigator.canShare || !navigator.share || !navigator.canShare({ files })) {
+    return Promise.resolve({ result: 'unsupported' });
   }
+  return navigator.share({ files }).then(
+    () => ({ result: 'shared' }),
+    (e) => (e && e.name === 'AbortError'
+      ? { result: 'cancelled' }
+      : { result: 'failed', error: `${e && e.name}: ${e && e.message}` }),
+  );
+}
+
+/** Desktop fallback: download each file. Does nothing useful on iPhone (use long-press there). */
+export function downloadFiles(files) {
   for (const f of files) {
     const a = document.createElement('a');
     a.href = URL.createObjectURL(f);
@@ -270,5 +281,4 @@ export async function savePhotos(blobs, baseName = 'vinted') {
     a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 4000);
   }
-  return 'downloaded';
 }

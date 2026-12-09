@@ -63,7 +63,12 @@ python -m http.server 8080
 | `js/photos.js` | auto-levels, crop and resize math (tested); canvas, white background, share/save (browser only) |
 | `js/replies.js` | reply templates (tested) |
 | `js/app.js` | UI wiring only |
-| `sw.js` | offline app shell, network-first. Bump `VERSION` on each release. |
+| `sw.js` | offline app shell, network-first with revalidation (`cache: 'no-cache'`) |
+| `scripts/release.py` | sets the version everywhere (`python scripts/release.py v9`): APP_VERSION, SW cache, `?v=` on every file URL |
+
+**Release:** run `python scripts/release.py vN`, run `npm test`, commit, push. Always use the script: the per-version URLs stop phones from mixing old and new files.
+
+Photo saving on iPhone: `shareFiles()` must be called synchronously in the tap handler with files already built, because Safari rejects `navigator.share()` after any `await`. The final photos are therefore built as soon as the listing appears.
 
 Tests use Node's built-in runner (`node --test`), with no dependencies.
 

@@ -11,7 +11,7 @@
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="icons/icon-192.png">
-  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="styles.css?v=v8">
 </head>
 <body>
   <header class="topbar"><h1 id="screen-title">Nouvelle annonce</h1></header>
@@ -51,6 +51,11 @@
 
       <div id="step-result" hidden>
         <div id="tips" class="notice" hidden></div>
+        <div id="result-photos-block" hidden>
+          <h2>Vos photos prêtes</h2>
+          <div id="result-photos" class="strip result-strip"></div>
+          <p class="hint">Appuyez sur « Enregistrer les photos », puis « Enregistrer les images ». Ou appuyez longuement sur une photo.</p>
+        </div>
         <div class="field-row">
           <label class="field grow">Titre <small id="title-count"></small>
             <input id="f-title" type="text" maxlength="100">
@@ -84,6 +89,7 @@
 
         <button id="btn-copy-all" class="btn big full">⧉ Copier titre + description</button>
         <button id="btn-save-photos" class="btn big full">⬇️ Enregistrer les photos</button>
+        <div id="save-hint" class="notice" hidden></div>
         <button id="btn-add-stock" class="btn primary big full">✅ Ajouter à mon stock</button>
         <button id="btn-restart" class="btn link full">Recommencer</button>
       </div>
@@ -159,6 +165,6 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
-  <script type="module" src="js/app.js"></script>
+  <script type="module" src="js/app.js?v=v8"></script>
 </body>
 </html>

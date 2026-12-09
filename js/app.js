@@ -3,13 +3,13 @@
  * photos.js / replies.js (unit-tested); this file only reads the DOM, calls them
  * and renders.
  */
-import * as Store from './store.js';
-import * as AI from './ai.js';
-import * as Photos from './photos.js';
-import * as Replies from './replies.js';
-import * as Report from './report.js';
+import * as Store from './store.js?v=v8';
+import * as AI from './ai.js?v=v8';
+import * as Photos from './photos.js?v=v8';
+import * as Replies from './replies.js?v=v8';
+import * as Report from './report.js?v=v8';
 
-export const APP_VERSION = 'v7';
+export const APP_VERSION = 'v8';
 const SETTINGS_KEY = 'vh_settings_v1';
 const PHOTO_TIMEOUT_MS = 30000;
 const MAX_PHOTOS = 8;
@@ -25,6 +25,9 @@ let settings = loadSettings();
  * @type {{base: Blob, out: Blob, thumb: string}[]} */
 let photos = [];
 let whiteBlob = null; // cached white-background version of photo 1
+/** Final photos for the result screen, built before the save tap (Safari share rule). */
+let resultFiles = [];
+let resultUrls = [];
 const BUSY_KEY = 'vh_busy'; // set during heavy work; if still set at boot, the phone killed the page
 let stockFilter = 'online';
 
@@ -320,6 +323,7 @@ $('btn-generate').addEventListener('click', async () => {
       onAttempt: (a) => attempts.push(attemptLine(a)),
     });
     fillForm(lastListing);
+    try { await prepareResultPhotos(); } catch (pe) { toast('Photos : ' + pe.message, true); }
     report('ANNONCE-OK', [`${images.length} photo(s) · « ${lastListing.title} » · ${lastListing.priceQuick}-${lastListing.priceMax} €`, ...attempts]);
   } catch (e) {
     const msg = e && e.message ? e.message : 'Erreur inattendue : ' + String(e);
@@ -331,9 +335,10 @@ $('btn-generate').addEventListener('click', async () => {
   }
 });
 
-$('btn-manual').addEventListener('click', () => {
+$('btn-manual').addEventListener('click', async () => {
   lastListing = null;
   fillForm({ condition: 'Très bon état' });
+  try { await prepareResultPhotos(); } catch (e) { toast(e.message, true); }
 });
 
 document.querySelectorAll('[data-copy]').forEach((b) =>
@@ -342,18 +347,39 @@ document.querySelectorAll('[data-copy]').forEach((b) =>
 $('btn-copy-all').addEventListener('click', () =>
   copy(Store.listingText({ title: $('f-title').value, description: $('f-description').value }), 'Titre + description copiés'));
 
-$('btn-save-photos').addEventListener('click', async () => {
-  if (!photos.length) return toast('Aucune photo.', true);
-  try {
-    setProgress('Préparation des photos…');
-    const blobs = await finalPhotos(setProgress);
-    const res = await Photos.savePhotos(blobs, 'vinted-' + new Date().toISOString().slice(0, 10));
-    if (res === 'downloaded') toast('Photos téléchargées ✓');
-  } catch (e) {
-    toast(e.message || 'Enregistrement impossible.', true);
-  } finally {
-    setProgress('');
+/** Build the final photo files and show them full-size on the result screen. */
+async function prepareResultPhotos() {
+  resultUrls.forEach((u) => URL.revokeObjectURL(u));
+  resultFiles = [];
+  resultUrls = [];
+  $('save-hint').hidden = true;
+  if (photos.length) {
+    const blobs = await finalPhotos(() => {});
+    resultFiles = Photos.makeFiles(blobs, 'vinted-' + new Date().toISOString().slice(0, 10));
+    resultUrls = resultFiles.map((f) => URL.createObjectURL(f));
   }
+  $('result-photos').innerHTML = resultUrls.map((u, i) => `<img src="${u}" alt="Photo ${i + 1}">`).join('');
+  $('result-photos-block').hidden = resultUrls.length === 0;
+  $('btn-save-photos').hidden = resultUrls.length === 0;
+}
+
+function showSaveHint(msg) {
+  const h = $('save-hint');
+  h.hidden = !msg;
+  h.textContent = msg || '';
+}
+
+// No await before shareFiles(): Safari only opens the share sheet straight from the tap.
+$('btn-save-photos').addEventListener('click', () => {
+  if (!resultFiles.length) return toast('Aucune photo.', true);
+  const n = resultFiles.length;
+  Photos.shareFiles(resultFiles).then((r) => {
+    report('PHOTOS', [`${n} photo(s) · ${r.result}${r.error ? ' · ' + r.error : ''}`]);
+    if (r.result === 'shared') showSaveHint('');
+    else if (r.result === 'cancelled') showSaveHint('Partage annulé. Dans le menu, choisissez « Enregistrer les images ».');
+    else if (r.result === 'unsupported' && !Photos.isIOS()) { Photos.downloadFiles(resultFiles); toast('Photos téléchargées ✓'); }
+    else showSaveHint('Le partage n’a pas marché sur ce téléphone. Appuyez longuement sur chaque photo ci-dessus, puis « Enregistrer dans Photos ».');
+  });
 });
 
 $('btn-add-stock').addEventListener('click', async () => {
@@ -384,6 +410,10 @@ $('btn-add-stock').addEventListener('click', async () => {
 });
 
 function resetNew() {
+  resultUrls.forEach((u) => URL.revokeObjectURL(u));
+  resultUrls = [];
+  resultFiles = [];
+  $('result-photos').innerHTML = '';
   photos = [];
   whiteBlob = null;
   showError('');
